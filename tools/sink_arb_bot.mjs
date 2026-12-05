@@ -813,7 +813,12 @@ async function main() {
     });
     const minFloorMicro = (mkt.minOutUsdcMicro * 9990n) / 10000n;
     const res = await buildAndExecuteJupiterSwap(solConn, solKeypair, swapUakt, minFloorMicro, DRY_RUN);
-    log("SWAP-ONLY", "Result", res);
+    log("SWAP-ONLY", "Swap Result", res);
+    if (RETURN_USDC_TO) {
+      const retMicro = DRY_RUN ? minFloorMicro : BigInt(res.postUsdcMicro);
+      const retRes = await returnUsdcToAddress(solConn, solKeypair, RETURN_USDC_TO, retMicro, DRY_RUN);
+      log("SWAP-ONLY", "USDC Return Result", retRes);
+    }
     return;
   }
 
