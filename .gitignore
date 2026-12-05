@@ -1,0 +1,38 @@
+# Large binaries (download via release assets as documented in README.md)
+bin/
+tools/bin/
+
+# Cloned upstream reference repositories
+vendor/
+
+# Node.js dependencies
+node_modules/
+tools/node_modules/
+
+# Runtime logs, daemon outputs, and transient state files
+*.log
+*.out
+*.err
+reports/arb_bot_live.log
+reports/price_watch.out
+reports/data/*.err
+reports/data/price_log_run1_buggy.csv
+reports/data/arb_state.json
+
+# Scratch / one-off inspection scripts
+tools/inspect_sdk.mjs
+
+# Secrets, private keys, and certificates (never commit)
+.env
+.env.*
+*wallet*.json
+*keypair*.json
+*.pem
+*.key
+*.info
+*.address
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*~

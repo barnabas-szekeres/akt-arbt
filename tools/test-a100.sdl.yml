@@ -1,0 +1,40 @@
+---
+version: "2.0"
+
+services:
+  app:
+    image: nginx:1.27
+    expose:
+      - port: 80
+        as: 80
+        to:
+          - global: true
+
+profiles:
+  compute:
+    a100:
+      resources:
+        cpu:
+          units: 1
+        memory:
+          size: 2Gi
+        storage:
+          - size: 1Gi
+        gpu:
+          units: 1
+          attributes:
+            vendor:
+              nvidia:
+                - model: a100
+  placement:
+    akash:
+      pricing:
+        a100:
+          denom: uakt
+          amount: 3000
+
+deployment:
+  app:
+    akash:
+      profile: a100
+      count: 1

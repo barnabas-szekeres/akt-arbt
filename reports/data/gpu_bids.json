@@ -1,0 +1,16 @@
+{
+  "scannedOrders": 114,
+  "totalOpenBids": 1,
+  "cheapestBids": [
+    {
+      "owner": "akash1008l639687lnkcscsrha36n5zdt3qzz30yzc67",
+      "dseq": "22804439",
+      "provider": "akash13va9yxc8a7wlc882g72uj4g2fscj93hdk0uycp",
+      "gpus": "1x wildcard",
+      "bidUsdPerHour": 1.3806,
+      "bidUsdPerGpuHour": 1.3806,
+      "state": "open",
+      "orderMaxPrice": 59.99999999999999
+    }
+  ]
+}

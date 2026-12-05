@@ -1,0 +1,407 @@
+{
+  "matchedGpuLeases": 216,
+  "cheapest": [
+    {
+      "dseq": "16290310",
+      "provider": "akash1jhyzahhfkx9qhhp2gjzqg3qrqwxlp22zzp8v97",
+      "owner": "akash1cujyj9853gesyhd5dl8k9rz6lzzautv8x0ld64",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0111,
+      "usdPerGpuHour": 0.0111,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "23269983",
+      "provider": "akash1u5cdg7k3gl43mukca4aeultuz8x2j68mgwn28e",
+      "owner": "akash1zafgpzh6vhn29tj8wldd94lfufnfj3dll49wsx",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0196,
+      "usdPerGpuHour": 0.0196,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29079659",
+      "provider": "akash1qguussvx77f6f3g8akza9crxkr7g8kv55maca4",
+      "owner": "akash1yt5m2kq5p350k0w50ag5q833paupr5qhpm3dtx",
+      "gpus": "1x vendor/nvidia/model/rtx4000sada",
+      "gpuUnits": 1,
+      "usdPerHour": 0.033,
+      "usdPerGpuHour": 0.033,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "21387462",
+      "provider": "akash172ynydh3lg4w9gnkhalx8w93wcc3dhhcse7yxn",
+      "owner": "akash1975xzz85vmyrg7sqplx8l3h63g2upw9xmwgwxw",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0498,
+      "usdPerGpuHour": 0.0498,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "21387477",
+      "provider": "akash172ynydh3lg4w9gnkhalx8w93wcc3dhhcse7yxn",
+      "owner": "akash1975xzz85vmyrg7sqplx8l3h63g2upw9xmwgwxw",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0498,
+      "usdPerGpuHour": 0.0498,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796344933223",
+      "provider": "akash1sevd2ymtty3dpq9ycxgkhuzzk4fe6mchqdwd4e",
+      "owner": "akash1r98vwkxurcjxl9lfpj9ctv4qmgyupn3up60eu4",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0736,
+      "usdPerGpuHour": 0.0736,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1795631018731",
+      "provider": "akash1sevd2ymtty3dpq9ycxgkhuzzk4fe6mchqdwd4e",
+      "owner": "akash1qphruq0k9nzn8ek60l6q0wceh4agfyxq23lt3u",
+      "gpus": "1x vendor/nvidia/model/a100",
+      "gpuUnits": 1,
+      "usdPerHour": 0.1047,
+      "usdPerGpuHour": 0.1047,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796481010587",
+      "provider": "akash15tl6v6gd0nte0syyxnv57zmmspgju4c3xfmdhk",
+      "owner": "akash19t3madvhrq32rxfx9y7j8zv5w5t5xzdk6aulqy",
+      "gpus": "1x vendor/nvidia/model/rtx4000ada",
+      "gpuUnits": 1,
+      "usdPerHour": 0.1428,
+      "usdPerGpuHour": 0.1428,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "26396789",
+      "provider": "akash1gzszd3xyf293l4cwq2pnys7j8elxpnmqpgl8sr",
+      "owner": "akash1h2gjj5hlwrrrxfujets2ce4ucyw407at2xgafu",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.1484,
+      "usdPerGpuHour": 0.1484,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29713819",
+      "provider": "akash19m6ym6rmszlxla40pmj4cwz9ngu47jcy6ducus",
+      "owner": "akash1qjd59qfvc8wx64qkrvkzhcxyxmykfnkxwg0cdl",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.16,
+      "usdPerGpuHour": 0.16,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796292716660",
+      "provider": "akash1rja3y2ctj3tzmesvh0zfhzzx95rfjw405hwt8d",
+      "owner": "akash1lgywxynlyfvu82vjmdye0yql3jrhaxeuxkprhz",
+      "gpus": "5x vendor/nvidia/model/rtx3090",
+      "gpuUnits": 5,
+      "usdPerHour": 0.8263,
+      "usdPerGpuHour": 0.1653,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29618089",
+      "provider": "akash10trhnstmcrrxt4wfzghkp4wmn39a0vplv3vsnj",
+      "owner": "akash1t9rmz38te4mvhunf55hqx65l44kq2jh026k8wd",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.167,
+      "usdPerGpuHour": 0.167,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796484995964",
+      "provider": "akash16yr3wxt97ae045a06kr3ycde9srcgpg8syjxxm",
+      "owner": "akash1zfd2t5l83uf2rq4m92dtdvt33c84a8800kxurf",
+      "gpus": "1x vendor/nvidia/model/v100",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2,
+      "usdPerGpuHour": 0.2,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29818311",
+      "provider": "akash1cm6f79lw736kceh7t7mw4rf8nxr553jfnz2s3t",
+      "owner": "akash13mgs7zuw7927y9zqpah6xn298hnya5p2e2pdzt",
+      "gpus": "1x vendor/nvidia/model/a100",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2196,
+      "usdPerGpuHour": 0.2196,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1792361094846",
+      "provider": "akash1rja3y2ctj3tzmesvh0zfhzzx95rfjw405hwt8d",
+      "owner": "akash1x9uaty59agdqkagcwvk54va8jkrve28s8mue3f",
+      "gpus": "1x vendor/nvidia/model/a100/ram/40Gi",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2204,
+      "usdPerGpuHour": 0.2204,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29816422",
+      "provider": "akash1rja3y2ctj3tzmesvh0zfhzzx95rfjw405hwt8d",
+      "owner": "akash18at68ct05c24f4hn2uux3vwe4982whxen7fexs",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2272,
+      "usdPerGpuHour": 0.2272,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796495111722",
+      "provider": "akash1hgulk6aekakqzc0v6wukrd3dy9n90f5gkl4ezk",
+      "owner": "akash1v8gel0yrkvpu2269g6hwkdknp5uwaj5aqf9edv",
+      "gpus": "1x vendor/nvidia/model/v100/ram/32Gi",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2448,
+      "usdPerGpuHour": 0.2448,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29812966",
+      "provider": "akash1cm6f79lw736kceh7t7mw4rf8nxr553jfnz2s3t",
+      "owner": "akash1uq6ld42ezkhfd0zsrehfduve26ut45fy4v5teh",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2562,
+      "usdPerGpuHour": 0.2562,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "22857304",
+      "provider": "akash1qa3upnrx5v2rkhss46yd7vjaf45t2qndkzu5yz",
+      "owner": "akash1tusmeyk0gqjsysz345a4q6w2nyg36e5l0uxw0j",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2669,
+      "usdPerGpuHour": 0.2669,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796409644321",
+      "provider": "akash1hgulk6aekakqzc0v6wukrd3dy9n90f5gkl4ezk",
+      "owner": "akash1avuml6hrmrf7azt8l2sv0v2q7px32fkj4u9nl7",
+      "gpus": "1x vendor/nvidia/model/a100",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2796,
+      "usdPerGpuHour": 0.2796,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796499247960",
+      "provider": "akash16yr3wxt97ae045a06kr3ycde9srcgpg8syjxxm",
+      "owner": "akash1em9gz0yrlgjps5af2mh7z4tluqz3r65v3tc5wz",
+      "gpus": "1x vendor/nvidia/model/rtx5000",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2904,
+      "usdPerGpuHour": 0.2904,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29781818",
+      "provider": "akash19ewuk5mwk8twhqspv9rerkhjpzn9psgt4aws2m",
+      "owner": "akash1scs6vfgwamnnarmsz26yy63244pakvul5rszxs",
+      "gpus": "4x vendor/nvidia/model/*",
+      "gpuUnits": 4,
+      "usdPerHour": 1.2284,
+      "usdPerGpuHour": 0.3071,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29805093",
+      "provider": "akash19ewuk5mwk8twhqspv9rerkhjpzn9psgt4aws2m",
+      "owner": "akash1scs6vfgwamnnarmsz26yy63244pakvul5rszxs",
+      "gpus": "4x vendor/nvidia/model/*",
+      "gpuUnits": 4,
+      "usdPerHour": 1.2284,
+      "usdPerGpuHour": 0.3071,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29809748",
+      "provider": "akash1tcxls0pr53qehnznsyxf2kqt0tmt6mc6wax83w",
+      "owner": "akash1scs6vfgwamnnarmsz26yy63244pakvul5rszxs",
+      "gpus": "4x vendor/nvidia/model/b300",
+      "gpuUnits": 4,
+      "usdPerHour": 1.2284,
+      "usdPerGpuHour": 0.3071,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29819930",
+      "provider": "akash1tcxls0pr53qehnznsyxf2kqt0tmt6mc6wax83w",
+      "owner": "akash1scs6vfgwamnnarmsz26yy63244pakvul5rszxs",
+      "gpus": "1x vendor/nvidia/model/b300",
+      "gpuUnits": 1,
+      "usdPerHour": 0.3449,
+      "usdPerGpuHour": 0.3449,
+      "priceDenom": "uact"
+    }
+  ],
+  "absoluteCheapest": [
+    {
+      "dseq": "14878028",
+      "provider": "akash1474snv59vl6kq0afrzfkwcyr8n5dfxjxfldkzy",
+      "owner": "akash1ggk74pf9avxh3llu30yfhmr345h2yrpf7c2cdu",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0003,
+      "usdPerGpuHour": 0.0003,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "16290310",
+      "provider": "akash1jhyzahhfkx9qhhp2gjzqg3qrqwxlp22zzp8v97",
+      "owner": "akash1cujyj9853gesyhd5dl8k9rz6lzzautv8x0ld64",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0111,
+      "usdPerGpuHour": 0.0111,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "23269983",
+      "provider": "akash1u5cdg7k3gl43mukca4aeultuz8x2j68mgwn28e",
+      "owner": "akash1zafgpzh6vhn29tj8wldd94lfufnfj3dll49wsx",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0196,
+      "usdPerGpuHour": 0.0196,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29079659",
+      "provider": "akash1qguussvx77f6f3g8akza9crxkr7g8kv55maca4",
+      "owner": "akash1yt5m2kq5p350k0w50ag5q833paupr5qhpm3dtx",
+      "gpus": "1x vendor/nvidia/model/rtx4000sada",
+      "gpuUnits": 1,
+      "usdPerHour": 0.033,
+      "usdPerGpuHour": 0.033,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "21387462",
+      "provider": "akash172ynydh3lg4w9gnkhalx8w93wcc3dhhcse7yxn",
+      "owner": "akash1975xzz85vmyrg7sqplx8l3h63g2upw9xmwgwxw",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0498,
+      "usdPerGpuHour": 0.0498,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "21387477",
+      "provider": "akash172ynydh3lg4w9gnkhalx8w93wcc3dhhcse7yxn",
+      "owner": "akash1975xzz85vmyrg7sqplx8l3h63g2upw9xmwgwxw",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0498,
+      "usdPerGpuHour": 0.0498,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796344933223",
+      "provider": "akash1sevd2ymtty3dpq9ycxgkhuzzk4fe6mchqdwd4e",
+      "owner": "akash1r98vwkxurcjxl9lfpj9ctv4qmgyupn3up60eu4",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.0736,
+      "usdPerGpuHour": 0.0736,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1795631018731",
+      "provider": "akash1sevd2ymtty3dpq9ycxgkhuzzk4fe6mchqdwd4e",
+      "owner": "akash1qphruq0k9nzn8ek60l6q0wceh4agfyxq23lt3u",
+      "gpus": "1x vendor/nvidia/model/a100",
+      "gpuUnits": 1,
+      "usdPerHour": 0.1047,
+      "usdPerGpuHour": 0.1047,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796481010587",
+      "provider": "akash15tl6v6gd0nte0syyxnv57zmmspgju4c3xfmdhk",
+      "owner": "akash19t3madvhrq32rxfx9y7j8zv5w5t5xzdk6aulqy",
+      "gpus": "1x vendor/nvidia/model/rtx4000ada",
+      "gpuUnits": 1,
+      "usdPerHour": 0.1428,
+      "usdPerGpuHour": 0.1428,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "26396789",
+      "provider": "akash1gzszd3xyf293l4cwq2pnys7j8elxpnmqpgl8sr",
+      "owner": "akash1h2gjj5hlwrrrxfujets2ce4ucyw407at2xgafu",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.1484,
+      "usdPerGpuHour": 0.1484,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29713819",
+      "provider": "akash19m6ym6rmszlxla40pmj4cwz9ngu47jcy6ducus",
+      "owner": "akash1qjd59qfvc8wx64qkrvkzhcxyxmykfnkxwg0cdl",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.16,
+      "usdPerGpuHour": 0.16,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796292716660",
+      "provider": "akash1rja3y2ctj3tzmesvh0zfhzzx95rfjw405hwt8d",
+      "owner": "akash1lgywxynlyfvu82vjmdye0yql3jrhaxeuxkprhz",
+      "gpus": "5x vendor/nvidia/model/rtx3090",
+      "gpuUnits": 5,
+      "usdPerHour": 0.8263,
+      "usdPerGpuHour": 0.1653,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29618089",
+      "provider": "akash10trhnstmcrrxt4wfzghkp4wmn39a0vplv3vsnj",
+      "owner": "akash1t9rmz38te4mvhunf55hqx65l44kq2jh026k8wd",
+      "gpus": "1x vendor/nvidia/model/*",
+      "gpuUnits": 1,
+      "usdPerHour": 0.167,
+      "usdPerGpuHour": 0.167,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "1796484995964",
+      "provider": "akash16yr3wxt97ae045a06kr3ycde9srcgpg8syjxxm",
+      "owner": "akash1zfd2t5l83uf2rq4m92dtdvt33c84a8800kxurf",
+      "gpus": "1x vendor/nvidia/model/v100",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2,
+      "usdPerGpuHour": 0.2,
+      "priceDenom": "uact"
+    },
+    {
+      "dseq": "29818311",
+      "provider": "akash1cm6f79lw736kceh7t7mw4rf8nxr553jfnz2s3t",
+      "owner": "akash13mgs7zuw7927y9zqpah6xn298hnya5p2e2pdzt",
+      "gpus": "1x vendor/nvidia/model/a100",
+      "gpuUnits": 1,
+      "usdPerHour": 0.2196,
+      "usdPerGpuHour": 0.2196,
+      "priceDenom": "uact"
+    }
+  ]
+}
