@@ -154,6 +154,7 @@ bridge's ~134 s.
 │   ├── 02-bme-provider-execution.md       # BME (AEP-76) & provider GPU underpricing findings
 │   ├── 03-sink-arb-bot-playbook.md        # Operational runbook (Hungarian)
 │   └── data/                              # price logs, signals.csv, cycle state + journal (git-ignored)
+├── dashboard/                             # Read-only web page over the bot's logs (see dashboard/README.md)
 └── tools/
     ├── sink_arb_bot.mjs                   # Entry point: wires the modules together
     ├── config.mjs                         # Strict CLI parsing, defaults from the environment
@@ -235,3 +236,19 @@ Another environment: `ARB_ENV_FILE=../.env.testnet node sink_arb_bot.mjs ...`
 
 Exit codes: `0` done, `1` error (state is saved; continue with `--resume`), `2` halted and waiting
 for you, `64` invalid arguments.
+
+### 4.3. Dashboard
+
+`dashboard/` is a token-protected, read-only page that shows sales, realised profit, the running
+cycle and the premium history from the bot's log, journal and signal files. It holds no keys and
+cannot act on the bot.
+
+```bash
+cd dashboard
+pnpm install && pnpm build
+node server/server.mjs --new-token         # prints the login token once
+pnpm start                                 # http://127.0.0.1:8787
+```
+
+The bot's output has to go to `reports/arb_bot_live.log` for the status and the premium chart.
+Details, settings and how to publish it privately: [dashboard/README.md](dashboard/README.md).
