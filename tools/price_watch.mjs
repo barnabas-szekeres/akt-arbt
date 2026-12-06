@@ -1,123 +1,182 @@
 #!/usr/bin/env node
-// AKT cross-venue premium watcher.
-// Polls CEX spot books (Gate, KuCoin, OKX, Bitget, MEXC) and Solana DEX
-// executable quotes (Jupiter) and appends one CSV row per interval.
-// Usage: node price_watch.mjs [--interval 60000] [--out ../reports/data/price_log.csv]
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+// AKT cross-venue premium logger. No npm dependencies.
+//
+// Every interval it records what the arbitrage bot would see: the cost of buying the size on
+// Coinbase (walking the ask ladder, with the taker fee), the executable Solana quote for the
+// same size, and the resulting net. Gate.io / KuCoin top-of-book are logged for reference.
+//
+// Usage: node price_watch.mjs [--interval 60000] [--amount-akt 1000] [--taker-fee-pct 0.6]
+//                             [--cushion-bps 100] [--out ../reports/data/price_log_v2.csv]
+//
+// The taker fee comes from --taker-fee-pct, else from your Coinbase account when an API key is
+// configured, else 0.60% is assumed (and said so on start-up).
 
-const MINT = "5d3fjPDdkYbtYcAMR9PC2TANaEyhzuyP8JxTEwqjVgBZ";
-const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-const args = process.argv.slice(2);
-const arg = (name, def) => {
-  const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : def;
-};
-const interval = Number(arg("--interval", "60000"));
-const out = arg("--out", new URL("../reports/data/price_log.csv", import.meta.url).pathname);
+import { setting } from "./env.mjs"; // first: loads .env
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { feeMicro, fillFromAsks, formatDecimal, minOutForSlippage, parseDecimal, pctToPpm } from "./arb_math.mjs";
+import { createCoinbaseClient, loadCoinbaseCredentials } from "./coinbase.mjs";
+import { createJupiterClient } from "./jupiter.mjs";
+
+const { values: opts } = parseArgs({
+  strict: true,
+  allowPositionals: false,
+  options: {
+    interval: { type: "string" },
+    out: { type: "string" },
+    "amount-akt": { type: "string" },
+    "taker-fee-pct": { type: "string" },
+    "cushion-bps": { type: "string" },
+  },
+});
+
+const interval = Number(opts.interval ?? "60000");
+if (!Number.isFinite(interval) || interval < 5000) throw new Error("--interval must be at least 5000 ms");
+const out = resolve(opts.out ?? fileURLToPath(new URL("../reports/data/price_log_v2.csv", import.meta.url)));
+const errFile = `${out}.err`;
+const amountUakt = parseDecimal(opts["amount-akt"] ?? "1000", 6);
+const cushionBps = BigInt(opts["cushion-bps"] ?? "100");
 
 const HEADER = [
-  "ts", "gate_bid", "gate_ask", "kucoin_bid", "kucoin_ask",
-  "okx_bid", "okx_ask", "bitget_bid", "bitget_ask", "mexc_bid", "mexc_ask",
-  "jup_mid", "orca_usd", "raydium_usd",
-  "quote1k_in", "quote1k_out", "quote1k_impact", "quote1k_eff_price",
-  "quote5k_out", "quote5k_eff_price",
-  "premium_1k_vs_gate_ask_pct", "premium_1k_vs_kucoin_ask_pct", "net_1k_after_fees_usd",
+  "ts", "amount_akt",
+  "cb_best_bid", "cb_best_ask", "cb_limit_price", "cb_levels",
+  "gate_bid", "gate_ask", "kucoin_bid", "kucoin_ask",
+  "jup_out_usd", "jup_eff_price", "jup_impact_pct", "jup_5x_eff_price",
+  "taker_fee_pct", "cb_cost_usd", "net_usd", "net_after_cushion_usd",
+  "premium_vs_cb_cost_pct", "premium_vs_gate_ask_pct",
 ].join(",");
 
-async function jget(url, timeoutMs = 10000) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 research" }, signal: ctrl.signal });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    return await r.json();
-  } finally {
-    clearTimeout(t);
+mkdirSync(dirname(out), { recursive: true });
+if (existsSync(out)) {
+  const existing = readFileSync(out, "utf8").split("\n", 1)[0];
+  if (existing !== HEADER) {
+    throw new Error(`${out} has a different column layout. Pick another file with --out instead of mixing formats.`);
   }
+} else {
+  writeFileSync(out, `${HEADER}\n`);
 }
 
-const safe = async (fn, fallback = null) => {
-  try { return await fn(); } catch { return fallback; }
+const credentials = loadCoinbaseCredentials({
+  keyFile: resolve((process.env.COINBASE_KEY_FILE || "~/.akash/coinbase_cdp_key.json").replace(/^~(?=$|\/)/, process.env.HOME ?? "~")),
+});
+const cb = createCoinbaseClient({ credentials, productId: setting("COINBASE_PRODUCT") });
+const jup = createJupiterClient({
+  inputMint: setting("AKT_MINT"),
+  outputMint: setting("USDC_MINT"),
+  apiKey: process.env.JUP_API_KEY || null,
+});
+
+let takerFeePpm;
+let feeSource;
+if (opts["taker-fee-pct"] !== undefined) {
+  takerFeePpm = pctToPpm(opts["taker-fee-pct"]);
+  feeSource = "--taker-fee-pct";
+} else if (credentials) {
+  takerFeePpm = (await cb.getFeeTier()).takerFeePpm;
+  feeSource = "your Coinbase fee tier";
+} else {
+  takerFeePpm = 6000n;
+  feeSource = "ASSUMED (no --taker-fee-pct and no Coinbase key)";
+}
+
+async function getJson(url) {
+  const res = await fetch(url, { headers: { "User-Agent": "akt-price-watch/2.0" }, signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
+  return res.json();
+}
+const optional = async (fn) => {
+  try {
+    return await fn();
+  } catch {
+    return null;
+  }
 };
-
-async function quoteSolana(amountUakt, slippageBps = 100) {
-  const q = await jget(
-    `https://lite-api.jup.ag/swap/v1/quote?inputMint=${MINT}&outputMint=${USDC}&amount=${amountUakt}&slippageBps=${slippageBps}`
-  );
-  return { out: Number(q.outAmount) / 1e6, impactPct: Number(q.priceImpactPct) * 100 };
-}
+const num = (v) => (v === null || v === undefined || v === "" ? "" : String(v));
+const pct = (numerator, denominator) => ((Number(numerator) / Number(denominator)) * 100).toFixed(4);
 
 async function snapshot() {
-  const [gate, kucoin, okx, bitget, mexc, jup, dex] = await Promise.all([
-    safe(() => jget("https://api.gateio.ws/api/v4/spot/tickers?currency_pair=AKT_USDT").then(a => a[0])),
-    safe(() => jget("https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=AKT-USDT").then(a => a.data)),
-    safe(() => jget("https://www.okx.com/api/v5/market/ticker?instId=AKT-USDT").then(a => a.data?.[0])),
-    safe(() => jget("https://api.bitget.com/api/v2/spot/market/tickers?symbol=AKTUSDT").then(a => a.data?.[0])),
-    safe(() => jget("https://api.mexc.com/api/v3/ticker/bookTicker?symbol=AKTUSDT")),
-    safe(() => jget(`https://lite-api.jup.ag/price/v3?ids=${MINT}`).then(a => a[MINT])),
-    safe(() => jget(`https://api.dexscreener.com/latest/dex/tokens/${MINT}`).then(a => a.pairs ?? [])),
+  // Coinbase and Jupiter are required; the reference venues are best effort.
+  const [book, quote, quote5x, gate, kucoin] = await Promise.all([
+    cb.getOrderBook({ limit: 50 }),
+    jup.quote(amountUakt, 50),
+    optional(() => jup.quote(amountUakt * 5n, 50)),
+    optional(() => getJson("https://api.gateio.ws/api/v4/spot/tickers?currency_pair=AKT_USDT").then((a) => a[0])),
+    optional(() => getJson("https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=AKT-USDT").then((a) => a.data)),
   ]);
-  const q1 = await safe(() => quoteSolana(1_000_000_000));
-  const q5 = await safe(() => quoteSolana(5_000_000_000));
 
-  const orca = dex?.find(p => p.dexId === "orca" && p.liquidity?.usd > 10000);
-  const ray = dex?.find(p => p.dexId === "raydium" && p.liquidity?.usd > 10000);
-
-  const gateBid = Number(gate?.highest_bid ?? NaN);
-  const gateAsk = Number(gate?.lowest_ask ?? NaN);
-  const kcBid = Number(kucoin?.bestBid ?? NaN);
-  const kcAsk = Number(kucoin?.bestAsk ?? NaN);
-  const okxBid = Number(okx?.bidPx ?? NaN);
-  const okxAsk = Number(okx?.askPx ?? NaN);
-  const bgBid = Number(bitget?.bidPr ?? NaN);
-  const bgAsk = Number(bitget?.askPr ?? NaN);
-  const mexBid = Number(mexc?.bidPrice ?? NaN);
-  const mexAsk = Number(mexc?.askPrice ?? NaN);
-
-  const eff1k = q1 ? q1.out / 1000 : NaN; // per-AKT executable price
-  const premGate = q1 && gateAsk ? (eff1k / gateAsk - 1) * 100 : NaN;
-  const premKc = q1 && kcAsk ? (eff1k / kcAsk - 1) * 100 : NaN;
-
-  // Net USD for a 1000 AKT cycle: buy at CEX ask (+0.1% taker), withdraw fee ~1 AKT,
-  // bridge feeless, swap on Solana per quote, withdraw USDC (~$0.01), sell (+0.1%).
-  const buyCost = 1000 * gateAsk * 1.001;
-  const solOut = q1 ? q1.out : NaN;
-  const sellNet = solOut * 0.999 - 0.01;
-  const net1k = Number.isFinite(buyCost) && Number.isFinite(sellNet)
-    ? sellNet - buyCost - 0.39 /* 1 AKT withdraw fee @ ~0.39 */ - 0.05 /* akash gas */
-    : NaN;
+  const fill = fillFromAsks(book.asks, amountUakt);
+  if (!fill.ok) throw new Error(`Coinbase ask side shows only ${formatDecimal(fill.availableUakt, 6, 2)} AKT`);
+  const cost = fill.costMicro + feeMicro(fill.costMicro, takerFeePpm);
+  const net = quote.outMicro - cost;
+  const netCushioned = minOutForSlippage(quote.outMicro, cushionBps) - cost;
+  const effPrice = (quote.outMicro * 1_000_000n) / amountUakt;
+  const eff5x = quote5x ? (quote5x.outMicro * 1_000_000n) / (amountUakt * 5n) : null;
+  const gateAsk = gate?.lowest_ask ? Number(gate.lowest_ask) : null;
 
   return [
     new Date().toISOString(),
-    gateBid, gateAsk, kcBid, kcAsk, okxBid, okxAsk, bgBid, bgAsk, mexBid, mexAsk,
-    jup?.usdPrice ?? NaN, orca?.priceUsd ?? NaN, ray?.priceUsd ?? NaN,
-    1000, q1?.out ?? NaN, q1?.impactPct ?? NaN, eff1k,
-    q5?.out ?? NaN, q5 ? q5.out / 5000 : NaN,
-    premGate.toFixed(4), premKc.toFixed(4), net1k.toFixed(4),
+    formatDecimal(amountUakt, 6),
+    num(book.rawBids[0]?.price),
+    formatDecimal(fill.bestPriceMicro, 6, 4),
+    formatDecimal(fill.worstPriceMicro, 6, 4),
+    fill.levelsUsed,
+    num(gate?.highest_bid),
+    num(gate?.lowest_ask),
+    num(kucoin?.bestBid),
+    num(kucoin?.bestAsk),
+    formatDecimal(quote.outMicro, 6, 2),
+    formatDecimal(effPrice, 6, 4),
+    (quote.priceImpactBps / 100).toFixed(2),
+    eff5x === null ? "" : formatDecimal(eff5x, 6, 4),
+    formatDecimal(takerFeePpm, 4),
+    formatDecimal(cost, 6, 2),
+    formatDecimal(net, 6, 2),
+    formatDecimal(netCushioned, 6, 2),
+    pct(net, cost),
+    gateAsk ? ((Number(effPrice) / 1e6 / gateAsk - 1) * 100).toFixed(4) : "",
   ].join(",");
 }
 
-mkdirSync(dirname(out), { recursive: true });
-if (!existsSync(out)) writeFileSync(out, HEADER + "\n");
+console.log(
+  `[price_watch] ${formatDecimal(amountUakt, 6)} AKT every ${interval} ms -> ${out}\n` +
+    `[price_watch] taker fee ${formatDecimal(takerFeePpm, 4)}% (${feeSource}); cushion ${cushionBps} bps`,
+);
 
-console.log(`[price_watch] writing to ${out}, interval ${interval}ms`);
 let stop = false;
-process.on("SIGINT", () => { stop = true; });
-process.on("SIGTERM", () => { stop = true; });
+let wake = null;
+const requestStop = () => {
+  stop = true;
+  if (wake) wake();
+};
+process.on("SIGINT", requestStop);
+process.on("SIGTERM", requestStop);
 
 let n = 0;
 while (!stop) {
   const started = Date.now();
   try {
     const row = await snapshot();
-    appendFileSync(out, row + "\n");
-    n++;
-    if (n % 10 === 0 || n === 1) console.log(`[price_watch] ${row}`);
+    appendFileSync(out, `${row}\n`);
+    n += 1;
+    if (n === 1 || n % 10 === 0) console.log(`[price_watch] ${row}`);
   } catch (e) {
-    appendFileSync(out, `${new Date().toISOString()},ERROR,${String(e).replaceAll(",", ";")}\n`);
+    // Errors go to a side file so the CSV keeps one shape.
+    const line = `${new Date().toISOString()} ${e.message}`;
+    appendFileSync(errFile, `${line}\n`);
+    console.error(`[price_watch] ${line}`);
   }
   const wait = Math.max(0, interval - (Date.now() - started));
-  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  if (wait > 0 && !stop) {
+    await new Promise((r) => {
+      const timer = setTimeout(r, wait);
+      wake = () => {
+        clearTimeout(timer);
+        r();
+      };
+    });
+    wake = null;
+  }
 }
 console.log(`[price_watch] stopped after ${n} samples`);

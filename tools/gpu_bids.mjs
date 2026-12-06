@@ -3,11 +3,12 @@
 // compute implied USD/GPU/hour. This shows what a tenant would actually pay
 // if they deployed right now.
 // Usage: node gpu_bids.mjs [--orders 80] [--top 30]
+import { setting } from "./env.mjs"; // first: loads .env
 import { execFileSync } from "node:child_process";
 
-const BIN = `${process.env.HOME}/.local/bin/provider-services`;
-const NODE = "https://rpc.akashnet.net:443";
-const CHAIN = "akashnet-2";
+const BIN = process.env.PROVIDER_SERVICES_BIN || `${process.env.HOME}/.local/bin/provider-services`;
+const NODE = setting("AKASH_RPC");
+const CHAIN = setting("AKASH_CHAIN_ID");
 const args = process.argv.slice(2);
 const arg = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
 const ORDERS = Number(arg("--orders", "80"));

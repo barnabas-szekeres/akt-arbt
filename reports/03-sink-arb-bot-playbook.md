@@ -1,89 +1,127 @@
-# AKT → Solana „Sink" Híd Arbitrázs Bot — Futtatási Playbook
+# AKT → Solana „Sink" híd arbitrázs bot — futtatási playbook
 
-**Script:** `/home/user/AkashResearch/tools/sink_arb_bot.mjs`
-**Segédeszköz:** `/home/user/AkashResearch/tools/solana_wallet.mjs`
+**Script:** `tools/sink_arb_bot.mjs` · **Beállítások:** `.env` (minta: `.env.example`)
 
----
-
-## 1. Tárcák és feltöltési címek
-
-| Lánc | Cím | Kulcsfájl | Jelenlegi egyenleg | Szükséges az éles körhöz |
-|---|---|---|---|---|
-| **Akash (`akashnet-2`)** | `akash16le30qkuxetmv3v4sax48yl5qts95qvm6k3sk0` | `~/.akash/keyring-test` (`wallet`) | `19.993774 AKT` | **≥ 1000.1 AKT** (már van ~20 AKT, tehát még **+981 AKT** kiutalás kell CEX-ről) |
-| **Solana (`mainnet-beta`)** | `93UVJDRPRGdJp88XtnLQ26Gaj6SWmTNE5g27fYnPcx2F` | `~/.akash/solana-wallet.json` (`0600`) | `0 SOL` | **0.01 – 0.02 SOL** (Jupiter swap gáz + USDC ATA rent ~0.00204 SOL) |
-
-> **Fontos:** Az Akash → Solana bridge mintelésekor az AKT Associated Token Account (`5g9kSbAwFL7GxTJwgZs7iRDtt6Wu3LpikYXAsFGb3dUP`) létrehozási költségét (rent) **a híd relayer fizeti**, de a későbbi Jupiter `AKT → USDC` swaphoz és az USDC ATA (`ALBLaq5ZeF4YHTmBYtjbEMEtkkGfWekG5voWNTRLEhND`) megnyitásához kell legalább `0.008–0.015 SOL` a Solana tárcán.
+Minden parancs a `tools/` mappából fut. `--execute` nélkül minden próbafutás: semmit nem vesz, nem küld be, és az állapotfájlt sem írja.
 
 ---
 
-## 2. Mit csinál a `sink_arb_bot.mjs` lépésről lépésre?
+## 1. Tárcák és beállítások
 
-1. **Preflight & Safety Guard (`PREFLIGHT`):**
-   - Lekérdezi az élő Gate.io és KuCoin `AKT/USDT` ask árat (vagy a `--ref-price` kapcsolóval megadott tényleges vételi áradat).
-   - Lekérdezi az élő, kivitelezhető **Jupiter v1 quote**-ot (`1000 AKT → USDC`, 1% max slippage-dzsel).
-   - Ellenőrzi a 12 biztonsági feltételt:
-     - `akashSinkEnabled` (`x/sink` modul aktív)
-     - `solanaBridgeEnabled` (Solana `LaunchConfig.bridge_enabled == true`)
-     - `solanaRecipientValid` (cím az ed25519 görbén van, System-owned, AKT ATA nem hibás → **kizárja a `Voided/InvalidRecipient` esetet**)
-     - `amountAboveMin` (≥ 1000 AKT) és `amountBelowMax` (≤ 1M AKT)
-     - `akashQuotaHeadroomOk` és `solanaCapHeadroomOk` (napi 1M/10M plafonokban van elég hely)
-     - `akashBalanceEnough` (≥ `amount + 0.1 AKT` gáztartalék)
-     - `solanaGasEnough` (≥ `0.008 SOL`)
-     - `premiumAboveThreshold` (alapértelmezetten ≥ `1.2%` bruttó prémium)
-     - `netProfitAboveThreshold` (alapértelmezetten ≥ `$3.00` nettó profit az összes díj után)
-     - `priceImpactAcceptable` (≤ `2.5%` price impact Solanán)
-2. **Akash Sink Deposit (`DEPOSIT`):**
-   - Aláírja és beküldi az `/akash.sink.v1.MsgSink` tranzakciót az `akash-2.3` CLI-vel.
-   - Megvárja a blokkba kerülést, és kinyeri a kanonikus `TransferId`-t (`owner/height/sequence`), majd elmenti a `reports/data/arb_state.json` fájlba.
-3. **Cross-Chain Mint Watcher (`MINT-WATCH`):**
-   - 5 másodpercenként figyeli a determinisztikus Solana `TransferStatus` PDA-t (`["transfer", sha256(owner), height_le8, sequence_le8]`) és a tárca AKT egyenlegét.
-   - Medián **~134 másodperc** alatt detektálja a `Minted` állapotot.
-4. **Solana Jupiter v1 Swap (`SWAP-EXEC`):**
-   - Friss Jupiter quote-ot kér a megérkezett AKT mennyiségre.
-   - **Tőkevédelmi padló (`minFloorUsdcMicro`):** ha a 134 másodperc alatt az ár beesett volna a bekerülési költséged alá, **nem adja el veszteséggel**, hanem hibával megáll, így az AKT a tárcádban marad és bármikor eladható `--swap-only` móddal.
-   - Aláírja és beküldi a `VersionedTransaction`-t `veryHigh` prioritási díjjal (max 0.0005 SOL sapkával), majd megvárja a `confirmed` visszaigazolást.
-5. **Opcionális USDC visszautalás CEX-re (`USDC-RETURN`):**
-   - Ha megadod a `--return-usdc-to <CEX_SOLANA_USDC_DEPOSIT_ADDR>` kapcsolót, a swap után a kapott USDC-t automatikusan visszaküldi a tőzsdei Solana-USDC befizetési címedre.
+A saját címeid és a kulcsok helye a `.env`-ben van (nincs a repóban):
+
+| Mi | Változó | Megjegyzés |
+|---|---|---|
+| Akash tárca | `AKASH_ADDRESS` | A kulcs a keyringben (`AKASH_KEY_NAME`, alapból `wallet`). Élesben a bot megáll, ha a keyring címe nem ez. |
+| Solana tárca | `SOLANA_ADDRESS` | Kulcsfájl: `SOLANA_KEYPAIR`. A bot soha nem hoz létre új tárcát. |
+| USDC visszautalás címe | `RETURN_USDC_TO` | Pl. a Coinbase „USDC on Solana" befizetési címed. |
+| Coinbase API kulcs | `COINBASE_KEY_FILE` | CDP kulcs JSON, `chmod 600`, **ECDSA**, view + trade + transfer jog. |
+
+Kell még az Akash tárcán **≥ 0.1 AKT** gázra és a Solana tárcán **≥ 0.008 SOL** (a bridge a mintelt AKT tokenszámláját maga fizeti, de a swaphoz és a visszautaláshoz SOL kell).
+
+Egyenlegek:
+```bash
+node solana_wallet.mjs                      # Solana: SOL, AKT, USDC
+node coinbase_check.mjs                     # Coinbase: jogok, díjszint, egyenlegek, order-előnézet
+```
+
+Másik környezet: `ARB_ENV_FILE=../.env.testnet node sink_arb_bot.mjs ...`
 
 ---
 
-## 3. Parancsok a használathoz
+## 2. Mit csinál a bot
 
-### A) Előellenőrzés és szimuláció (Dry-Run — semmit nem küld be)
-```bash
-cd /home/user/AkashResearch/tools
-node sink_arb_bot.mjs --dry-run --amount-akt 1000
+Minden mód ugyanazon az állapotgépen fut; minden lépés előtt elmenti azt az azonosítót, amiből később megállapítható, megtörtént-e a lépés.
+
+```text
+BUY_SUBMITTED → BUY_FILLED → WITHDRAW_SUBMITTED → FUNDS_ON_AKASH → DEPOSIT_SIGNED
+→ DEPOSIT_COMMITTED → MINT_CONFIRMED → SWAP_SUBMITTED → SWAP_COMPLETED → RETURN_SUBMITTED → DONE
 ```
 
-### B) Tárca-egyenlegek ellenőrzése
-```bash
-cd /home/user/AkashResearch/tools
-# Solana tárca (SOL, AKT, USDC):
-node solana_wallet.mjs
+**Egyetlen nyereségszabály**, a vételnél és a bridge előtti kapunál is:
 
-# Akash tárca (AKT):
-./bin/akash-2.3 query bank balances akash16le30qkuxetmv3v4sax48yl5qts95qvm6k3sk0 \
-  --node https://rpc.akashnet.net:443 --chain-id akashnet-2
+```text
+Solana-ajánlat × (1 − párna)  ≥  bekerülés (+ elvárt profit)
 ```
 
-### C) Éles indítás — Várakozó módban (mielőtt kiutalod a CEX-ről az AKT-t)
-Elindíthatod **már a CEX kiutalás előtt**: 10 másodpercenként ellenőrzi az egyenleget és a prémiumot, és amint megérkezik az ≥1000.1 AKT + a ~0.01 SOL gáz, azonnal végrehajtja a kört:
-```bash
-cd /home/user/AkashResearch/tools
-node sink_arb_bot.mjs \
-  --execute \
-  --wait-for-funds \
-  --amount-akt 1000 \
-  --min-premium-pct 1.5 \
-  --min-net-usd 4.0
-```
-*(Ha a teljes tárcaegyenleget – pl. 1019.8 AKT – szeretnéd áthidalni, használd az `--amount-akt max` kapcsolót; ha ismert áron vettél CEX-en, add meg a `--ref-price 0.3752` kapcsolót; ha automatikus USDC visszautalást is kérsz a CEX-re, add hozzá a `--return-usdc-to <SOL_USDC_CÍM>` kapcsolót.)*
+- **Bekerülés:** `--auto` módban a tényleges Coinbase-teljesülés díjjal; kézi módban `--ref-price × mennyiség`.
+- **Párna** (`--cushion-bps`, alap 1%): ennyi áresést bír ki a kör a kiutalás és a bridge alatt.
+- **Padló:** a swap csak akkor megy ki, ha a láncon kényszerített minimum kimenete ≥ a bekerülés. A bot a padlót soha nem engedi lejjebb magától.
+- **A bridge egyirányú.** A kapu az utolsó visszafordítható pont: ha ott már nem éri meg, az AKT az Akash tárcán marad.
 
-### D) Megszakadt futás folytatása (`--resume`) vagy csak Solana eladás (`--swap-only`)
-```bash
-# Ha a bridge deposit már elment, de a folyamatot megszakítottad:
-node sink_arb_bot.mjs --execute --resume
+**Megállás (`HALTED_NEEDS_OPERATOR`):** ha valami a te döntésedet igényli (a kapu vagy a padló túl sokáig zárva, 2FA-kérés, zárolás, voidolt transfer, bármi váratlan), a bot leáll, kiírja az okot, és a pénzhez nem nyúl. Kilépési kód: `2`.
 
-# Ha az AKT már a Solana tárcán van, és csak USDC-re akarod váltani:
-node sink_arb_bot.mjs --execute --swap-only --amount-akt max
+---
+
+## 3. Sorrend az élesítésig
+
+### Megálló 1 — működik-e a Coinbase-oldal? (te futtatod)
+```bash
+node coinbase_check.mjs                              # csak olvas
+node coinbase_check.mjs --live-test-akt 3 --execute  # ~2 USD: pici vétel + kiutalás
 ```
+Ebből derül ki: kell-e 2FA az API-s kiutaláshoz, van-e zárolás a frissen vett AKT-n, **mennyi a kiutalási idő**, mennyi a taker díjad, és a hálózati díj ráadásként vagy levonásként megy-e. Az eszköz a végén kiírja, milyen kapcsolókat használj.
+
+### Megálló 2 — megéri-e? (árnyék-mód, 24–48 óra)
+```bash
+caffeinate -i node sink_arb_bot.mjs --auto --amount-akt 1000 --withdraw-latency-sec <mért idő>
+```
+Nem vesz semmit. Minden jelet beír a `reports/data/signals.csv`-be, majd a kiutalás + bridge idejének megfelelő késéssel azt is, mennyit ért volna akkor ugyanaz a pozíció (`later_net_usd`, `later_gate_open`). Ha a jelek nagy részénél a későbbi kapu zárva van, a szekvenciális folyamat nem éri meg.
+
+### Első éles kör
+```bash
+caffeinate -i node sink_arb_bot.mjs --auto --execute --amount-akt 1000 --max-usdc-per-cycle 450
+```
+Alapból egy kör után megáll (`--max-cycles`). Új vételt bármikor letilthatsz futás közben: `touch ../reports/data/STOP`.
+
+---
+
+## 4. Kézi kör (te vetted és utaltad ki az AKT-t)
+
+```bash
+# próba: ellenőrzések, deposit aláírása memóriában, swap összeállítása — semmi nem megy ki
+node sink_arb_bot.mjs --amount-akt 1330 --ref-price 0.37594
+
+# éles: megvárja, amíg megérkezik az AKT és nyitva a kapu
+node sink_arb_bot.mjs --execute --wait-for-funds --amount-akt 1330 --ref-price 0.37594
+```
+A `--ref-price` a **tényleges, díjakkal együtt számolt** bekerülési árad AKT-nként; éles kézi körhöz kötelező, mert ebből lesz a padló.
+
+---
+
+## 5. Megszakadt vagy megállt kör
+
+```bash
+node sink_arb_bot.mjs --resume             # csak megmutatja, hol tart és mi a következő lépés
+node sink_arb_bot.mjs --execute --resume   # folytatja
+```
+A folytatás ugyanazt a kódot futtatja, mint az első futás, és semmit nem ismétel meg vakon. A célcímet és a padlót az állapotfájl őrzi, nem kell újra megadni. A teljes eseménynapló: `reports/data/arb_state.journal.jsonl`.
+
+| Hol állt meg | Hol a pénz | Mit tehetsz |
+|---|---|---|
+| `BUY_FILLED` / `WITHDRAW_SUBMITTED` | AKT a Coinbase-en vagy úton | Old meg az okot (2FA, zárolás), majd `--execute --resume`; vagy add el a Coinbase-en és `--abandon-cycle`. |
+| `FUNDS_ON_AKASH` (kapu zárva) | AKT az Akash tárcán | Várj és `--execute --resume`; vagy küldd vissza a Coinbase-re, add el, és `--abandon-cycle`. |
+| `DEPOSIT_SIGNED` | Akash tárca vagy már a hídon | Nézd meg a tx hash-t az állapotfájlból egy explorerben, utána `--execute --resume`. |
+| `DEPOSIT_COMMITTED` | A hídon | `--execute --resume` tovább figyeli a mintet. Voidolt transfernél az Akash-oldali refund (72 órás ablak) a te dolgod. |
+| `MINT_CONFIRMED` (padló zárva) | AKT a Solana tárcán | Várj és `--execute --resume` — a padló marad. Csak tudatos döntéssel adj el alatta: lásd lent. |
+| `SWAP_COMPLETED` / `RETURN_SUBMITTED` | USDC a Solana tárcán | `--execute --resume`. |
+
+**Eladás a padló alatt** (veszteség tudatos realizálása) — csak kifejezett kapcsolóval megy:
+```bash
+node sink_arb_bot.mjs --execute --abandon-cycle                                  # a megállt kör lezárása
+node sink_arb_bot.mjs --execute --swap-only --amount-akt max --min-usdc-out 480  # saját alsó határral
+node sink_arb_bot.mjs --execute --swap-only --amount-akt max --no-floor          # piaci áron, határ nélkül
+```
+
+`--abandon-cycle` csak az állapotfájlt teszi félre (megőrzi `arb_state.json.abandoned-…` néven); pénzt nem mozgat.
+
+---
+
+## 6. Amit tudnod kell
+
+- A **Coinbase taker díj** dönti el, van-e egyáltalán nyereség; a bot a fiókodból olvassa ki.
+- A **kiutalás ideje** és a bridge ~134 mp-e alatt a Solana-ár a teljes nyereségnyit is eshet. A kapu és a padló megvéd a veszteséges eladástól, de cserébe AKT-ben maradhatsz.
+- **€1000 feletti** kiutalásnál a Coinbase saját tárcára egyszeri tulajdon-igazolást kér a mobilappban; intézd el előre.
+- Élesben használj dedikált Solana RPC-t (`SOLANA_RPC`) és Jupiter API kulcsot (`JUP_API_KEY`).
+- A transfer jogú Coinbase kulcsot korlátozd IP-re, és a Coinbase címjegyzékében csak az Akash címed legyen engedélyezve.
+- Kilépési kódok: `0` kész · `1` hiba (az állapot mentve, `--resume`) · `2` megállt, rád vár · `64` hibás kapcsoló.

@@ -3,8 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "ARB_NO_ENV_FILE=1 node --test \"test/*.test.mjs\""
+  },
   "dependencies": {
-    "@akashnetwork/chain-sdk": "file:../vendor/akash-sink-monitor/vendor/chain-sdk.tgz",
+    "@akashnetwork/chain-sdk": "https://raw.githubusercontent.com/akash-network/akash-sink-monitor/0387e3e2f8644de0da68470ef7de8a26ca856ed6/vendor/chain-sdk.tgz",
     "@coral-xyz/anchor": "^0.32.1",
     "@cosmjs/encoding": "0.39.0",
     "@cosmjs/proto-signing": "0.39.0",

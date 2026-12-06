@@ -3,20 +3,32 @@
 // Creates ~/.akash/solana-wallet.json (chmod 600) if missing, prints pubkey,
 // AKT/USDC ATA addresses, and live balances on Solana mainnet-beta.
 // Usage: node solana_wallet.mjs [--keypair ~/.akash/solana-wallet.json] [--rpc https://api.mainnet-beta.solana.com]
+import { setting } from "./env.mjs";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Connection, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 
-export const AKT_MINT = new PublicKey("5d3fjPDdkYbtYcAMR9PC2TANaEyhzuyP8JxTEwqjVgBZ");
-export const USDC_MINT = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
-export const SINK_PROGRAM = new PublicKey("98inUHb5mMaHWQZ9ut9PGrnmkMpncLZWWAyFwxCWagME");
+// Mainnet by default; override AKT_MINT / USDC_MINT / SINK_PROGRAM_ID in .env for another network.
+export const AKT_MINT = new PublicKey(setting("AKT_MINT"));
+export const USDC_MINT = new PublicKey(setting("USDC_MINT"));
+export const SINK_PROGRAM = new PublicKey(setting("SINK_PROGRAM_ID"));
 
-export function loadOrCreateKeypair(keypairPath) {
+/**
+ * Load the wallet keypair. With `create: false` a missing file is an error instead of a
+ * silently generated new wallet (the bot uses this: bridging to a fresh, unfunded wallet
+ * is never what you want).
+ */
+export function loadOrCreateKeypair(keypairPath, { create = true } = {}) {
   const full = resolve(keypairPath.replace(/^~/, process.env.HOME));
-  mkdirSync(dirname(full), { recursive: true });
   let created = false;
   if (!existsSync(full)) {
+    if (!create) {
+      throw new Error(
+        `Solana keypair not found at ${full}. Copy your wallet file there, or run "node solana_wallet.mjs" to create a new one.`,
+      );
+    }
+    mkdirSync(dirname(full), { recursive: true });
     const kp = Keypair.generate();
     writeFileSync(full, JSON.stringify(Array.from(kp.secretKey)), { mode: 0o600 });
     chmodSync(full, 0o600);
@@ -79,8 +91,8 @@ export async function inspectSolanaWallet(connection, pubkey) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
   const arg = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
-  const kpPath = arg("--keypair", `${process.env.HOME}/.akash/solana-wallet.json`);
-  const rpcUrl = arg("--rpc", process.env.SOLANA_RPC ?? "https://api.mainnet-beta.solana.com");
+  const kpPath = arg("--keypair", process.env.SOLANA_KEYPAIR || `${process.env.HOME}/.akash/solana-wallet.json`);
+  const rpcUrl = arg("--rpc", setting("SOLANA_RPC"));
 
   const { keypair, path, created } = loadOrCreateKeypair(kpPath);
   const conn = new Connection(rpcUrl, "confirmed");

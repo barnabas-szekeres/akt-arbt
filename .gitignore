@@ -18,6 +18,9 @@ reports/price_watch.out
 reports/data/*.err
 reports/data/price_log_run1_buggy.csv
 reports/data/arb_state.json
+reports/data/arb_state.json.*
+reports/data/arb_state.journal.jsonl
+reports/data/STOP
 
 # Scratch / one-off inspection scripts
 tools/inspect_sdk.mjs
@@ -25,6 +28,8 @@ tools/inspect_sdk.mjs
 # Secrets, private keys, and certificates (never commit)
 .env
 .env.*
+!.env.example
+*cdp*key*.json
 *wallet*.json
 *keypair*.json
 *.pem

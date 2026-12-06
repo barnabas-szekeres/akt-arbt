@@ -2,6 +2,7 @@
 // Sink transfer flow analysis: pages backwards through Minted transfer history,
 // aggregates daily volume, sender concentration and amount distribution.
 // Usage: node sink_flow.mjs [--pages 4] [--limit 500]
+import { setting } from "./env.mjs"; // first: loads .env
 import { Comet38Client, HttpClient } from "@cosmjs/tendermint-rpc";
 import { QueryClient } from "@cosmjs/stargate";
 import {
@@ -14,7 +15,7 @@ const args = process.argv.slice(2);
 const arg = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
 const PAGES = Number(arg("--pages", "4"));
 const LIMIT = Number(arg("--limit", "500"));
-const RPC = arg("--rpc", "https://rpc.akashnet.net:443");
+const RPC = arg("--rpc", setting("AKASH_RPC"));
 
 const comet = Comet38Client.create(new HttpClient(RPC, 15000));
 const query = new QueryClient(comet);

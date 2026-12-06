@@ -3,11 +3,12 @@
 // computes USD/hour per GPU. Flags leases whose implied GPU price is far below
 // the market reference (suspicious provider pricing).
 // Usage: node gpu_market.mjs [--leases 500] [--orders 500]
+import { setting } from "./env.mjs"; // first: loads .env
 import { execFileSync } from "node:child_process";
 
-const PATH_BIN = `${process.env.HOME}/.local/bin/provider-services`;
-const NODE = "https://rpc.akashnet.net:443";
-const CHAIN = "akashnet-2";
+const PATH_BIN = process.env.PROVIDER_SERVICES_BIN || `${process.env.HOME}/.local/bin/provider-services`;
+const NODE = setting("AKASH_RPC");
+const CHAIN = setting("AKASH_CHAIN_ID");
 const args = process.argv.slice(2);
 const arg = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
 const LEASES = Number(arg("--leases", "500"));

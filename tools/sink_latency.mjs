@@ -3,6 +3,7 @@
 // Reads the newest Minted transfers from akashnet-2, derives each Solana status
 // PDA, finds the mint transaction and compares block times.
 // Usage: node sink_latency.mjs [--n 10] [--rpc https://rpc.akashnet.net:443]
+import { setting } from "./env.mjs"; // first: loads .env
 import { createHash } from "node:crypto";
 import { fromBech32 } from "@cosmjs/encoding";
 import { Comet38Client, HttpClient } from "@cosmjs/tendermint-rpc";
@@ -17,10 +18,10 @@ import {
 const args = process.argv.slice(2);
 const arg = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
 const N = Number(arg("--n", "10"));
-const RPC = arg("--rpc", "https://rpc.akashnet.net:443");
-const SOLANA_RPC = arg("--solana", "https://api.mainnet-beta.solana.com");
-const PROGRAM = new PublicKey("98inUHb5mMaHWQZ9ut9PGrnmkMpncLZWWAyFwxCWagME");
-const CHAIN_ID = "akashnet-2";
+const RPC = arg("--rpc", setting("AKASH_RPC"));
+const SOLANA_RPC = arg("--solana", setting("SOLANA_RPC"));
+const PROGRAM = new PublicKey(setting("SINK_PROGRAM_ID"));
+const CHAIN_ID = setting("AKASH_CHAIN_ID");
 
 const statusPda = (owner, height, sequence) => {
   const { data: ownerRaw, prefix } = fromBech32(owner, 1023);

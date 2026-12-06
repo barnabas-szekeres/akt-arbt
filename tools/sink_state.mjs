@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Live Akash Sink state reader — read-only ABCI queries against akashnet-2.
 // Usage: node sink_state.mjs [rpc-url]
+import { setting } from "./env.mjs"; // first: loads .env
 import { Comet38Client, HttpClient } from "@cosmjs/tendermint-rpc";
 import { QueryClient } from "@cosmjs/stargate";
 import {
@@ -10,8 +11,8 @@ import {
   Sink_QueryParamsResponse,
 } from "@akashnetwork/chain-sdk/private-types/akash.v1";
 
-const url = process.argv[2] ?? process.env.AKASH_RPC ?? "https://rpc.akashnet.net:443";
-const CHAIN_ID = "akashnet-2";
+const url = process.argv[2] ?? setting("AKASH_RPC");
+const CHAIN_ID = setting("AKASH_CHAIN_ID");
 
 function plain(v) {
   if (v === null || v === undefined) return v;

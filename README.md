@@ -8,14 +8,18 @@ End-to-end research suite and automated execution engine for capturing cross-cha
 
 ### 1.1. Execution Wallets & Exchange Endpoints
 
-| Network / Role | Address | Notes / Key Location |
+Your own wallets and key locations are **not** stored in the repository. They live in `.env`
+(git-ignored; start from [`.env.example`](.env.example)), so each environment has its own file.
+
+| Role | Variable | Notes |
 |---|---|---|
-| **Akash Execution Wallet (`akashnet-2`)** | `akash16le30qkuxetmv3v4sax48yl5qts95qvm6k3sk0` | Local keyring (`~/.akash/keyring-test`, key: `wallet`) |
-| **Solana Execution Wallet (`mainnet-beta`)** | `93UVJDRPRGdJp88XtnLQ26Gaj6SWmTNE5g27fYnPcx2F` | Local keypair (`~/.akash/solana-wallet.json`, `0600`) |
-| **Solana Execution Wallet — `AKT` ATA** | `5g9kSbAwFL7GxTJwgZs7iRDtt6Wu3LpikYXAsFGb3dUP` | Associated Token Account for bridged SPL `AKT` |
-| **Solana Execution Wallet — `USDC` ATA** | `ALBLaq5ZeF4YHTmBYtjbEMEtkkGfWekG5voWNTRLEhND` | Associated Token Account for swapped `USDC` |
-| **Coinbase Solana `USDC` Deposit Address** | `9WM1yLPu6rj5TRkHChyWrUmpt4ZYazs17rqd289a9q8g` | Automated `USDC` return destination (`--return-usdc-to`) |
-| **Coinbase Solana `USDC` Deposit ATA** | `4c611Q4mUzNQFZhtUodJzUKU429tDtHshc8SE2F5CT7S` | Derived SPL `USDC` ATA for the Coinbase deposit owner |
+| **Akash execution wallet** | `AKASH_ADDRESS` | Signed with keyring key `AKASH_KEY_NAME` (backend `AKASH_KEYRING_BACKEND`). Live runs refuse to start if the keyring address differs. |
+| **Solana execution wallet** | `SOLANA_ADDRESS` | Keypair file `SOLANA_KEYPAIR` (`0600`). Its `AKT` / `USDC` token accounts are derived; `node tools/solana_wallet.mjs` prints them. |
+| **USDC return destination** | `RETURN_USDC_TO` | For example your Coinbase "USDC on Solana" deposit address. Its token account is created on first use. |
+| **Coinbase API key** | `COINBASE_KEY_FILE` | CDP key JSON (`0600`), ECDSA, view + trade + transfer. |
+
+The addresses in 1.2 - 1.4 are public protocol constants. The three the code uses (`AKT_MINT`,
+`USDC_MINT`, `SINK_PROGRAM_ID`) and `AKASH_CHAIN_ID` default to mainnet and can be overridden in `.env`.
 
 ### 1.2. Akash Sink Bridge (`x/sink` & Solana `akt` Program)
 
@@ -52,68 +56,88 @@ End-to-end research suite and automated execution engine for capturing cross-cha
 
 ---
 
-## 2. Arbitrage Bot Architecture & Execution Logic (`tools/sink_arb_bot.mjs`)
+## 2. Arbitrage Bot (`tools/sink_arb_bot.mjs`)
 
 ### 2.1. Economic Thesis
 
-The Akash Sink Bridge (`x/sink`) is a **one-way** bridge from `akashnet-2` to Solana (`mainnet-beta`) with a protocol-enforced minimum transfer size of **1,000 AKT** (`1,000,000,000 uakt`), zero protocol fee, and an empirical end-to-end mint latency of **134 seconds (median)**. Because supply can only flow from Akash to Solana in ≥1,000 AKT increments and cannot be unwrapped back to Akash via the contract, organic buy pressure on Solana DEXs (Orca Whirlpool / Raydium CLMM) or CEX price drops periodically create a **+1.6% to +2.9% executable premium** on Solana.
+The Akash Sink Bridge (`x/sink`) is a **one-way** bridge from `akashnet-2` to Solana with a protocol
+minimum of **1,000 AKT**, zero protocol fee and a measured mint latency of **~134 seconds (median)**.
+Because supply can only flow from Akash to Solana, buy pressure on the Solana pools periodically opens a
+premium over centralized exchanges.
 
-### 2.2. Five-Stage Execution State Machine
+The premium is **not persistent**. In the logs it ranged from **+2.9% to -1.5%** within a day and moved
+by 0.8 - 1.0% inside a single minute more than once. Whether a round trip pays depends on your real
+Coinbase taker fee (the bot reads it from your account) and on how long the Coinbase withdrawal takes.
 
-`tools/sink_arb_bot.mjs` implements a fault-tolerant, resumable state machine across Akash and Solana:
+### 2.2. Modes
+
+| Mode | What it does |
+|---|---|
+| *(default)* / `--wait-for-funds` | **Manual cycle.** You bought AKT and withdrew it to Akash yourself; the bot bridges, sells and returns the USDC. Needs `--ref-price` (your real all-in cost) for a live run. |
+| `--auto` | **Watches Coinbase.** Buys with a Fill-Or-Kill limit order only when the whole round trip is profitable, withdraws to Akash and runs the cycle. Without `--execute` this is **shadow mode**: signals are logged to `reports/data/signals.csv`, nothing is bought. |
+| `--swap-only` | Sells AKT already in the Solana wallet. A live run needs an explicit floor decision. |
+| `--resume` | Continues the unfinished cycle from the state file. |
+| `--abandon-cycle` | Retires a cycle you settled by hand. |
+
+Without `--execute` everything is a dry run: nothing is bought, broadcast or written.
+
+### 2.3. One State Machine
+
+Every mode runs on the same resumable machine (`tools/cycle.mjs`); a resumed run executes exactly the
+same code as a fresh one.
 
 ```text
-[1. PREFLIGHT & 12-POINT GUARD]
-       │
-       ▼
-[2. AKASH MsgSink DEPOSIT] ──► Persists canonical TransferId (owner/height/sequence)
-       │
-       ▼
-[3. SOLANA PDA MINT WATCHER] ──► Polls TransferStatus PDA (~134s median latency)
-       │
-       ▼
-[4. JUPITER v1 SWAP (AKT -> USDC)] ──► Enforces capital protection floor & priority fee cap
-       │
-       ▼
-[5. AUTOMATED USDC RETURN] ──► Idempotently creates CEX USDC ATA & transfers proceeds
+BUY_SUBMITTED -> BUY_FILLED -> WITHDRAW_SUBMITTED -> FUNDS_ON_AKASH -> DEPOSIT_SIGNED
+   (auto mode only)                                  ^ manual mode enters here
+-> DEPOSIT_COMMITTED -> MINT_CONFIRMED -> SWAP_SUBMITTED -> SWAP_COMPLETED -> RETURN_SUBMITTED -> DONE
+                        ^ swap-only enters here
+plus ABORTED (nothing was bought) and HALTED_NEEDS_OPERATOR
 ```
 
-#### Stage 1: Preflight & 12-Point Safety Guard (`PREFLIGHT`)
-Before any transaction is signed or broadcasted, the bot concurrently queries Akash ABCI (`x/sink/State`, `x/sink/Params`, `x/sink/Account`), Akash Bank balances, Solana `LaunchConfig` & `BridgeConfig` PDAs, CEX orderbooks (Coinbase, Gate.io, KuCoin), and a live **Jupiter v1 Swap Quote** for the exact target `uakt` amount. Execution proceeds only if all 12 invariants hold:
-1. `akashSinkEnabled`: `x/sink` `params.enabled == true`.
-2. `solanaBridgeEnabled`: Solana `LaunchConfig.bridge_enabled == true`.
-3. `solanaRecipientValid`: Verifies on-chain that the Solana recipient pubkey lies on the ed25519 curve, is owned by the System Program, is non-executable, and that its `AKT` ATA is either uninitialized (so the relayer's `create_idempotent` CPI creates it rent-free for us) or a valid initialized SPL Token account owned by the recipient. This strictly mirrors `contracts/solana/programs/akt/src/instructions/mint_transfer.rs::accepts_recipient`, **eliminating any risk of `Voided / InvalidRecipient`** and the 72-hour refund challenge window.
-4. `amountAboveMin`: `amountUakt >= 1,000,000,000` (`1,000 AKT`).
-5. `amountBelowMax`: `amountUakt <= 1,000,000,000,000` (`1,000,000 AKT`) on both chains.
-6. `akashQuotaHeadroomOk`: Remaining per-account daily quota and global daily epoch quota on Akash cover `amountUakt`.
-7. `solanaCapHeadroomOk`: Remaining UTC-day mint capacity in Solana `BridgeConfig` (`daily_mint_cap - minted_today`) covers `amountUakt`.
-8. `akashBalanceEnough`: Akash wallet balance `>= amountUakt + 100,000 uakt` (`0.1 AKT` gas reserve).
-9. `solanaGasEnough`: Solana wallet balance `>= --min-sol-gas` (default `0.008 SOL`) to guarantee the post-mint swap and ATA creation cannot stall for lack of gas.
-10. `premiumAboveThreshold`: Executable Jupiter output price exceeds reference buy price by `>= --min-premium-pct` (default `1.2%`).
-11. `netProfitAboveThreshold`: Net USD profit after all fees exceeds `>= --min-net-usd` (default `$3.00`).
-12. `priceImpactAcceptable`: Jupiter swap price impact is `<= 2.5%`.
+Before every side effect the bot persists the key that later identifies it, and on resume it looks
+that key up instead of repeating the action:
 
-#### Stage 2: Akash Sink Deposit & Canonical ID Resolution (`DEPOSIT`)
-- Signs and broadcasts `/akash.sink.v1.MsgSink` (`dest_type = DEST_TYPE_SOLANA`) using `akash v2.3.0`.
-- Polls `/cosmos/tx/v1beta1/txs/<txhash>` until committed in a block at height $H$.
-- Queries `/akash.sink.v1.Query/Transfers` filtered by `owner` at height $H$ to extract the exact canonical `TransferId` (`owner/height/sequence`) and writes `phase: "DEPOSIT_COMMITTED"` to `reports/data/arb_state.json`.
+| Step | Persisted first | Decided by | Never |
+|---|---|---|---|
+| Coinbase buy | `client_order_id`, pre-buy balance | order list + balance change | re-submitting a stale order |
+| Withdrawal | `idem` key, pre-withdraw Akash balance | Coinbase tx list, Akash balance increase | a new `idem` |
+| Bridge deposit | tx hash, signed bytes, account sequence, timeout height | tx lookup by hash, account sequence | signing with a fresh sequence |
+| Swap / USDC return | signature, raw tx, `lastValidBlockHeight` | signature status, finalized block height | a second live attempt |
 
-#### Stage 3: Cross-Chain Solana PDA Mint Watcher (`MINT-WATCH`)
-- Derives the deterministic Solana `TransferStatus` PDA using the exact seeds from `contracts/solana/programs/akt/src/constants.rs`:
-  $$\text{PDA} = \text{findProgramAddress}(\text{["transfer"}, \text{SHA256}(\text{bech32\_data}(\text{owner})), \text{LE64}(\text{height}), \text{LE64}(\text{sequence})\text{]}, \text{SINK\_PROGRAM})$$
-- Polls the PDA every 5 seconds with automatic retry on transient RPC errors.
-- Decodes the binary `TransferStatus` account layout (`proof_height`, `resolved_at_slot`, `outcome` variant tag `0 = Minted { amount, recipient }`, `1 = Voided { reason }`).
+This is tested by killing the process at every single external call, before and after the effect,
+and checking that exactly one buy, withdrawal, deposit, swap and return happened.
 
-#### Stage 4: Solana Jupiter v1 Swap with Capital Protection Floor (`SWAP-EXEC`)
-- Once `Minted` is confirmed, requests a fresh Jupiter v1 quote (`AKT -> USDC`) for the exact minted `uakt` balance.
-- **Capital Protection Guard:** Compares the new quote's worst-case slippage output (`otherAmountThreshold`) against `minFloorUsdcMicro` (locked in at deposit time above break-even cost). If market prices collapsed during the ~134s bridge window below the protection floor, the bot aborts the swap rather than realizing a loss, leaving `AKT` safely in the Solana wallet for `--swap-only` execution.
-- Builds a `VersionedTransaction` via `https://lite-api.jup.ag/swap/v1/swap` with dynamic compute unit limits and a `veryHigh` priority fee capped at `500,000 lamports` (`0.0005 SOL`), signs with `~/.akash/solana-wallet.json`, and confirms on-chain.
+### 2.4. The Profitability Rule and the Capital Floor
 
-#### Stage 5: Automated USDC Return to Exchange (`USDC-RETURN`)
-- When `--return-usdc-to <SOL_ADDRESS>` is provided (e.g., Coinbase Solana `USDC` deposit address `9WM1yLPu6rj5TRkHChyWrUmpt4ZYazs17rqd289a9q8g`), builds an atomic Solana transaction containing:
-  1. `createAssociatedTokenAccountIdempotentInstruction` (ensures the destination's `USDC` ATA exists even if it has never held `USDC` on-chain), and
-  2. `createTransferCheckedInstruction` for the full swapped `USDC` balance (`6` decimals).
-- Confirming this transaction completes the capital loop back to the exchange with `$0` conversion fee on Coinbase.
+One rule is used for the buy trigger and again at the gate before the one-way deposit:
+
+```text
+solana_quote * (1 - cushion)  >=  cost (+ required profit)
+```
+
+- **cost** is the real all-in cost: in `--auto` the actual Coinbase fill including the fee, priced at
+  entry as if the whole order filled at the limit price; in manual mode `--ref-price * amount`.
+- **cushion** (`--cushion-bps`, default 1%) absorbs an adverse move during the withdrawal and bridge.
+- The **floor** for the swap is the cost. The swap is signed only if its on-chain minimum output
+  (`--slippage-bps`, default 0.5%) is at or above the floor; otherwise the bot waits and re-quotes.
+  Because cushion >= slippage, "gate passed" implies "swap sendable at an unchanged quote".
+- The floor is never lowered automatically. When the gate or the floor stays closed past the time
+  limit the bot halts with the AKT untouched (on Akash before the deposit, in the Solana wallet after).
+
+### 2.5. Auto Mode
+
+1. **Start-up:** key permissions, fee tier, product status, bridge health, and the *no-inventory
+   invariants* (no AKT on Coinbase beyond dust, none on Akash beyond the gas reserve, none on Solana,
+   Coinbase USDC below 2x the order). Any leftover means an earlier cycle is unfinished and blocks buying.
+2. **Watch:** Coinbase ask depth every second, Jupiter quote every 2.5 s, bridge health every 30 s.
+   A signal needs `--confirm-ticks` consecutive profitable looks and a last-look quote.
+3. **Buy:** FOK limit at the deepest ask level needed; all-or-nothing, so no sub-minimum remainder.
+4. **Withdraw:** exactly the bridge amount, as soon as the fill is available.
+5. **Gate, deposit, mint, swap, return:** as in 2.3 / 2.4.
+
+Speed: book polling 1 s, arrival check 2 s, deposit inclusion 1 s, mint watch 1.5 s, swap
+rebroadcast every 2 s. Two things cannot be made faster: Coinbase's withdrawal processing and the
+bridge's ~134 s.
 
 ---
 
@@ -121,72 +145,93 @@ Before any transaction is signed or broadcasted, the bot concurrently queries Ak
 
 ```text
 .
-├── README.md                              # Architecture, address registry, and bot documentation
-├── .gitignore                             # Excludes binaries, vendor clones, node_modules, logs, and keys
+├── README.md
+├── .env.example                           # Settings template: wallets, key locations, endpoints, network
+├── .agents/skills/                        # Agent skills: akash, akash-provider, akash-node, coinbase-for-agents
+├── .claude/skills/                        #   links to the above for Claude Code (opencode reads .agents/skills)
 ├── reports/
-│   ├── 01-sink-bridge-arbitrage.md        # Sink bridge protocol audit & empirical latency/flow analysis
-│   ├── 02-bme-provider-execution.md       # BME (AEP-76) & Provider GPU underpricing findings
-│   ├── 03-sink-arb-bot-playbook.md        # Operational runbook for sink_arb_bot.mjs
-│   └── data/
-│       ├── price_log.csv                  # Live time-series of CEX vs. Solana executable AKT premiums
-│       ├── gpu_scan.json                  # Active GPU lease pricing dataset (216 GPU leases)
-│       └── gpu_bids.json                  # Live GPU order/bid snapshot
+│   ├── 01-sink-bridge-arbitrage.md        # Sink bridge protocol audit & latency/flow analysis
+│   ├── 02-bme-provider-execution.md       # BME (AEP-76) & provider GPU underpricing findings
+│   ├── 03-sink-arb-bot-playbook.md        # Operational runbook (Hungarian)
+│   └── data/                              # price logs, signals.csv, cycle state + journal (git-ignored)
 └── tools/
-    ├── package.json                       # Node.js dependencies (@cosmjs/*, @solana/web3.js, @solana/spl-token)
-    ├── package-lock.json
-    ├── sink_arb_bot.mjs                   # End-to-end Akash -> Solana Sink arbitrage execution bot
-    ├── solana_wallet.mjs                  # Solana keypair generator, ATA calculator & recipient validator
-    ├── price_watch.mjs                    # Continuous CEX/DEX executable spread logger
-    ├── sink_state.mjs                     # Direct ABCI reader for x/sink Params, State & Reporters
-    ├── sink_latency.mjs                   # Empirical Akash block-time vs. Solana mint-time latency profiler
-    ├── sink_flow.mjs                      # Historical x/sink transfer volume & sender concentration analyzer
-    ├── gpu_market.mjs                     # Active GPU lease $/GPU/hour scanner
-    ├── gpu_bids.mjs                       # Open GPU order bid scanner
-    └── test-a100.sdl.yml                  # Reference SDL for A100 GPU deployment testing
+    ├── sink_arb_bot.mjs                   # Entry point: wires the modules together
+    ├── config.mjs                         # Strict CLI parsing, defaults from the environment
+    ├── env.mjs / defaults.mjs             # .env loading, mainnet defaults
+    ├── arb_math.mjs                       # Depth VWAP, entry/gate rule, floor (integer math)
+    ├── watch.mjs                          # --auto buy trigger
+    ├── cycle.mjs                          # The resumable state machine
+    ├── state_store.mjs                    # Atomic, locked, per-cycle state + JSONL journal
+    ├── bridge_checks.mjs                  # Bridge preconditions, no-inventory invariants
+    ├── coinbase.mjs                       # Coinbase client (JWT auth, book, FOK order, send)
+    ├── jupiter.mjs                        # Jupiter quote / swap client
+    ├── akash.mjs                          # x/sink state, offline-signed deposit, tx lookup
+    ├── solana.mjs / sink_layout.mjs       # Bridge PDAs, tx build / send / confirm, decoders
+    ├── solana_wallet.mjs                  # Keypair loader, wallet inspector
+    ├── coinbase_check.mjs                 # Coinbase readiness check + small live withdrawal test
+    ├── price_watch.mjs                    # Coinbase-depth vs Solana premium logger
+    ├── sink_state.mjs / sink_latency.mjs / sink_flow.mjs / gpu_market.mjs / gpu_bids.mjs   # research
+    └── test/                              # node --test suites (no network, no npm packages needed)
 ```
 
 ---
 
-## 4. Setup & CLI Usage
+## 4. Setup & Usage
 
 ### 4.1. Prerequisites
-1. **Node.js 24+** (`cd tools && npm install`)
-2. **Akash Node CLI `v2.3.0`** (required for `tx sink deposit`), placed at `tools/bin/akash-2.3`:
-   ```bash
-   mkdir -p tools/bin
-   curl -sL -o /tmp/akash23.zip https://github.com/akash-network/node/releases/download/v2.3.0/akash_2.3.0_linux_amd64.zip
-   unzip -j /tmp/akash23.zip akash -d tools/bin/
-   mv tools/bin/akash tools/bin/akash-2.3 && chmod +x tools/bin/akash-2.3
-   ```
 
-### 4.2. Bot Commands
+1. **Node.js 24** and dependencies: `cd tools && npm install`
+   (`@akashnetwork/chain-sdk` is a pinned archive from `akash-network/akash-sink-monitor`: the Sink
+   types are not in any published npm version.)
+2. **Akash CLI v2.3.0** at `tools/bin/akash-2.3` (or point `AKASH_BIN` at it):
+   ```bash
+   mkdir -p tools/bin && cd tools/bin
+   # macOS (universal):  akash_2.3.0_darwin_all.zip      Linux: akash_2.3.0_linux_amd64.zip
+   curl -sLO https://github.com/akash-network/node/releases/download/v2.3.0/akash_2.3.0_darwin_all.zip
+   curl -sL https://github.com/akash-network/node/releases/download/v2.3.0/akash_2.3.0_checksums.txt | grep darwin_all
+   shasum -a 256 akash_2.3.0_darwin_all.zip      # must match the line above
+   unzip -j akash_2.3.0_darwin_all.zip akash && mv akash akash-2.3 && chmod +x akash-2.3
+   ```
+3. **Keys on this machine:** the Akash key in the keyring (`akash keys add wallet --recover ...`) and
+   the Solana keypair file. The bot never creates a wallet by itself.
+4. **Settings:** `cp .env.example .env` and fill in your addresses and key locations.
+5. For `--auto`: a **Coinbase CDP API key** created with the **ECDSA** algorithm on the default
+   portfolio with view + trade + transfer. Restrict it by IP and enable Coinbase's address allowlist
+   with only your Akash address. Recommended: a free Jupiter API key (`JUP_API_KEY`) and a dedicated
+   Solana RPC (`SOLANA_RPC`).
+
+### 4.2. Commands
 
 ```bash
 cd tools
+npm test                                   # unit + crash-injection tests
 
-# 1. Inspect or initialize Solana wallet & verify Sink recipient eligibility
-node solana_wallet.mjs
+# Coinbase readiness (read-only), then a tiny real buy + withdrawal that measures latency and fees
+node coinbase_check.mjs
+node coinbase_check.mjs --live-test-akt 3 --execute
 
-# 2. Dry-Run (simulates Akash MsgSink via REST & builds/signs Solana Jupiter swap without broadcasting)
-node sink_arb_bot.mjs \
-  --dry-run \
-  --amount-akt 1330 \
-  --ref-price 0.37594 \
-  --return-usdc-to 9WM1yLPu6rj5TRkHChyWrUmpt4ZYazs17rqd289a9q8g
+# Shadow mode: log every buy signal and what it was worth after withdrawal + bridge time
+node sink_arb_bot.mjs --auto --amount-akt 1000 --withdraw-latency-sec 300
 
-# 3. Live Execution with Auto-Wait (polls every 10s until CEX withdrawal lands, then executes full cycle)
-node sink_arb_bot.mjs \
-  --execute \
-  --wait-for-funds \
-  --amount-akt 1330 \
-  --ref-price 0.37594 \
-  --min-premium-pct 1.2 \
-  --min-net-usd 4.0 \
-  --return-usdc-to 9WM1yLPu6rj5TRkHChyWrUmpt4ZYazs17rqd289a9q8g
+# Live auto mode, one cycle, hard cap on the buy
+node sink_arb_bot.mjs --auto --execute --amount-akt 1000 --max-usdc-per-cycle 450
 
-# 4. Resume an in-flight deposit from reports/data/arb_state.json
-node sink_arb_bot.mjs --execute --resume --return-usdc-to 9WM1yLPu6rj5TRkHChyWrUmpt4ZYazs17rqd289a9q8g
+# Manual cycle: rehearse, then run once the AKT has arrived
+node sink_arb_bot.mjs --amount-akt 1330 --ref-price 0.37594
+node sink_arb_bot.mjs --execute --wait-for-funds --amount-akt 1330 --ref-price 0.37594
 
-# 5. Swap-only mode (if AKT is already minted on Solana)
-node sink_arb_bot.mjs --execute --swap-only --amount-akt max
+# Continue / inspect an unfinished cycle (without --execute it only describes the next step)
+node sink_arb_bot.mjs --resume
+node sink_arb_bot.mjs --execute --resume
+
+# Sell AKT that is already on Solana, never below 500 USDC in total
+node sink_arb_bot.mjs --execute --swap-only --amount-akt max --min-usdc-out 500
+
+# Stop new buys without interrupting a cycle in flight
+touch ../reports/data/STOP
 ```
+
+Another environment: `ARB_ENV_FILE=../.env.testnet node sink_arb_bot.mjs ...`
+
+Exit codes: `0` done, `1` error (state is saved; continue with `--resume`), `2` halted and waiting
+for you, `64` invalid arguments.

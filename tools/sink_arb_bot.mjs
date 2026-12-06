@@ -1,1043 +1,903 @@
 #!/usr/bin/env node
 /**
- * Akash -> Solana "Sink" Bridge Arbitrage Execution Bot
+ * Akash -> Solana "Sink" bridge arbitrage bot.
  *
- * End-to-end on-chain execution pipeline:
- *   1. Preflight & Safety Guard:
- *      - Live CEX (Gate/KuCoin) ask vs executable Solana Jupiter quote (AKT -> USDC)
- *      - Akash x/sink module params & daily epoch quota headroom
- *      - Solana akt program LaunchConfig (bridge_enabled) & BridgeConfig daily mint cap headroom
- *      - Recipient wallet curve/owner/ATA validity (prevents Voided/InvalidRecipient)
- *      - Akash uakt balance (>= amount + gas reserve) & Solana SOL gas balance (>= 0.008 SOL)
- *   2. Akash Sink Deposit:
- *      - Signs & broadcasts MsgSink via akash v2.3.0 CLI (or simulates in --dry-run)
- *      - Resolves committed block height & canonical Sink transfer ID (owner/height/sequence)
- *   3. Cross-Chain Mint Watcher:
- *      - Polls Solana TransferStatus PDA + recipient AKT ATA balance + Akash settlement status
- *      - Median latency ~134s; alerts immediately if Hold/Conflict/Void occurs
- *   4. Solana Jupiter v1 Swap (AKT -> USDC):
- *      - Requests fresh quote, enforces floor price (minUsdcOut), signs VersionedTransaction
- *      - Submits with priority fee and confirms on Solana mainnet
- *   5. Optional USDC Return Transfer:
- *      - If --return-usdc-to <SOL_ADDR> is set, transfers received USDC back to CEX deposit address
+ * This file only wires things together. The logic lives in:
+ *   config.mjs        strict command-line parsing
+ *   arb_math.mjs      depth-aware pricing, the entry/gate rule, the capital floor
+ *   watch.mjs         the --auto buy trigger (Coinbase book vs Solana quote)
+ *   cycle.mjs         the resumable state machine every mode runs on
+ *   state_store.mjs   atomic, locked, per-cycle state + journal
+ *   coinbase.mjs / jupiter.mjs / akash.mjs / solana.mjs   the outside world
+ *
+ * Modes: manual (default, optionally --wait-for-funds), --auto, --swap-only, --resume,
+ * --abandon-cycle. Without --execute nothing is bought, broadcast or written.
  */
 
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fromBech32 } from "@cosmjs/encoding";
-import { Comet38Client, HttpClient } from "@cosmjs/tendermint-rpc";
-import { QueryClient } from "@cosmjs/stargate";
+import { LOADED_ENV_FILE } from "./env.mjs"; // must stay first: loads .env before anything reads it
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import {
-  Connection,
-  PublicKey,
-  Transaction,
-  VersionedTransaction,
-} from "@solana/web3.js";
-import {
-  createAssociatedTokenAccountIdempotentInstruction,
-  createTransferCheckedInstruction,
-  getAssociatedTokenAddressSync,
-  TOKEN_PROGRAM_ID,
-} from "@solana/spl-token";
-import {
-  QueryAccountRequest,
-  QueryAccountResponse,
-  QueryStateResponse,
-  QueryTransferRequest,
-  QueryTransferResponse,
-  QueryTransfersRequest,
-  QueryTransfersResponse,
-  Sink_QueryParamsResponse,
-  Sink_Status,
-} from "@akashnetwork/chain-sdk/private-types/akash.v1";
-import {
-  AKT_MINT,
-  USDC_MINT,
-  SINK_PROGRAM,
-  loadOrCreateKeypair,
-  inspectSolanaWallet,
-} from "./solana_wallet.mjs";
+  buySizeUakt,
+  fillFromAsks,
+  feeMicro,
+  fmtAkt,
+  fmtUsd,
+  formatDecimal,
+  gatePasses,
+  notionalMicro,
+  swapSendable,
+} from "./arb_math.mjs";
+import { evaluateBridge, GAS_RESERVE_UAKT, inventoryViolations } from "./bridge_checks.mjs";
+import { buildTravelRule, createCoinbaseClient, loadCoinbaseCredentials } from "./coinbase.mjs";
+import { ConfigError, HELP, parseConfig } from "./config.mjs";
+import { CycleHaltedError, PHASE_DESCRIPTIONS, resumeHalted, runCycle } from "./cycle.mjs";
+import { createJupiterClient } from "./jupiter.mjs";
+import { createStateStore, StateBusyError, StateCorruptError, StateLockedError } from "./state_store.mjs";
+import { watchForEntry } from "./watch.mjs";
 
-// ---------------------------------------------------------------------------
-// CLI Arguments & Defaults
-// ---------------------------------------------------------------------------
-const args = process.argv.slice(2);
-const hasFlag = (f) => args.includes(f);
-const getArg = (name, def) => {
-  const i = args.indexOf(name);
-  return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
-};
-
-if (hasFlag("--help") || hasFlag("-h")) {
-  console.log(`
-Akash -> Solana "Sink" Bridge Arbitrage Bot
-===========================================
-
-Usage:
-  node sink_arb_bot.mjs [options]
-
-Modes:
-  --dry-run                Default mode if --execute is omitted. Runs all live checks,
-                           simulates the Akash MsgSink tx and builds/signs the Solana
-                           Jupiter swap tx without broadcasting anything.
-  --execute                LIVE execution mode (broadcasts transactions on Akash & Solana).
-  --wait-for-funds         Poll Akash wallet until balance >= amount + gas AND premium
-                           meets thresholds, then automatically trigger execution.
-  --resume                 Resume an interrupted run from --state-file.
-  --swap-only              Skip Akash bridge deposit; immediately swap existing Solana AKT -> USDC.
-
-Parameters:
-  --amount-akt <num|max>   AKT amount to bridge (default: 1000; "max" uses balance - 0.1 AKT).
-  --ref-price <usd>        Your actual CEX buy price per AKT (optional; defaults to live Gate/KuCoin ask).
-  --min-premium-pct <pct>  Minimum required gross premium % over ref price (default: 1.2).
-  --min-net-usd <usd>      Minimum required net profit in USD after all fees (default: 3.0).
-  --slippage-bps <bps>     Max slippage on Jupiter swap in bps (default: 100 = 1.0%).
-  --min-sol-gas <sol>      Minimum SOL required on Solana wallet for swap gas (default: 0.008).
-  --return-usdc-to <addr>  Optional Solana address (e.g. CEX Solana-USDC deposit address) to
-                           automatically forward the swapped USDC to.
-  --akash-key <name>       Keyring key name (default: wallet).
-  --keyring-backend <bck>  Keyring backend (default: test).
-  --solana-keypair <path>  Path to Solana keypair JSON (default: ~/.akash/solana-wallet.json).
-  --akash-rpc <url>        Akash RPC endpoint (default: https://rpc.akashnet.net:443).
-  --akash-rest <url>       Akash REST endpoint for tx simulation (default: https://akash-api.polkachu.com).
-  --solana-rpc <url>       Solana RPC endpoint (default: https://api.mainnet-beta.solana.com).
-  --state-file <path>      Persistent state file (default: ../reports/data/arb_state.json).
-`);
-  process.exit(0);
-}
-
-const EXECUTE = hasFlag("--execute");
-const DRY_RUN = !EXECUTE || hasFlag("--dry-run");
-const WAIT_FOR_FUNDS = hasFlag("--wait-for-funds");
-const RESUME = hasFlag("--resume");
-const SWAP_ONLY = hasFlag("--swap-only");
-
-const AMOUNT_ARG = getArg("--amount-akt", "1000");
-const REF_PRICE_ARG = getArg("--ref-price", null);
-const MIN_PREMIUM_PCT = Number(getArg("--min-premium-pct", "1.2"));
-const MIN_NET_USD = Number(getArg("--min-net-usd", "3.0"));
-const SLIPPAGE_BPS = Number(getArg("--slippage-bps", "100"));
-const MIN_SOL_GAS = Number(getArg("--min-sol-gas", "0.008"));
-const RETURN_USDC_TO = getArg("--return-usdc-to", null);
-
-const AKASH_KEY = getArg("--akash-key", "wallet");
-const KEYRING_BACKEND = getArg("--keyring-backend", "test");
-const SOLANA_KP_PATH = getArg("--solana-keypair", `${process.env.HOME}/.akash/solana-wallet.json`);
-const AKASH_RPC = getArg("--akash-rpc", process.env.AKASH_RPC ?? "https://rpc.akashnet.net:443");
-const AKASH_REST = getArg("--akash-rest", process.env.AKASH_REST ?? "https://akash-api.polkachu.com");
-const SOLANA_RPC = getArg("--solana-rpc", process.env.SOLANA_RPC ?? "https://api.mainnet-beta.solana.com");
-const STATE_FILE = resolve(
-  getArg("--state-file", new URL("../reports/data/arb_state.json", import.meta.url).pathname),
-);
-const AKASH_BIN = resolve(new URL("./bin/akash-2.3", import.meta.url).pathname);
-const CHAIN_ID = "akashnet-2";
-const GAS_RESERVE_UAKT = 100_000n; // 0.1 AKT safety reserve for Akash tx fees
-
-// ---------------------------------------------------------------------------
-// Logging & State Persistence
-// ---------------------------------------------------------------------------
-function log(step, msg, data = null) {
-  const ts = new Date().toISOString();
-  const prefix = DRY_RUN ? "[DRY-RUN]" : "[LIVE]";
-  console.log(`${ts} ${prefix} [${step}] ${msg}`);
-  if (data !== null) {
-    console.log(JSON.stringify(data, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
-  }
-}
-
-function loadState() {
-  if (!existsSync(STATE_FILE)) return null;
-  try {
-    return JSON.parse(readFileSync(STATE_FILE, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function saveState(patch) {
-  mkdirSync(dirname(STATE_FILE), { recursive: true });
-  const prev = loadState() ?? {};
-  const next = { ...prev, ...patch, updatedAt: new Date().toISOString() };
-  writeFileSync(STATE_FILE, JSON.stringify(next, null, 2));
-  return next;
-}
+const STATE_VERSION = 2;
+const AUTO_PHASES_NEEDING_COINBASE = new Set(["BUY_SUBMITTED", "BUY_FILLED", "WITHDRAW_SUBMITTED"]);
+// A cycle resumed in any of these phases will still have to touch the Akash chain.
+const PHASES_NEEDING_AKASH = new Set([
+  "BUY_SUBMITTED",
+  "BUY_FILLED",
+  "WITHDRAW_SUBMITTED",
+  "FUNDS_ON_AKASH",
+  "DEPOSIT_SIGNED",
+  "DEPOSIT_COMMITTED",
+]);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const jsonSafe = (_, v) => (typeof v === "bigint" ? v.toString() : v);
 
-async function fetchJson(url, options = {}, timeoutMs = 12000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+let DRY = true;
+function log(step, msg, data = null) {
+  console.log(`${new Date().toISOString()} ${DRY ? "[DRY-RUN]" : "[LIVE]"} [${step}] ${msg}`);
+  if (data !== null) console.log(JSON.stringify(data, jsonSafe, 2));
+}
+
+class UserError extends Error {}
+
+// ---------------------------------------------------------------------------
+// Adapters (npm dependencies are loaded lazily so --help and config errors never need them)
+// ---------------------------------------------------------------------------
+async function importDep(spec) {
   try {
-    const res = await fetch(url, {
-      ...options,
-      headers: { "User-Agent": "akash-sink-arb-bot/1.0", ...(options.headers ?? {}) },
-      signal: ctrl.signal,
-    });
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status} from ${url}: ${body.slice(0, 200)}`);
+    return await import(spec);
+  } catch (e) {
+    if (e.code === "ERR_MODULE_NOT_FOUND") {
+      throw new UserError(`${e.message}\nDependencies are missing. Run: cd tools && npm install`);
     }
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
+    throw e;
   }
 }
 
-// ---------------------------------------------------------------------------
-// Step 1: Market & Bridge Health Readers
-// ---------------------------------------------------------------------------
-async function getMarketSnapshot(amountUakt) {
-  const amountAkt = Number(amountUakt) / 1e6;
-  const [gate, kucoin, coinbase, jupQuote] = await Promise.all([
-    fetchJson("https://api.gateio.ws/api/v4/spot/tickers?currency_pair=AKT_USDT")
-      .then((a) => a[0])
-      .catch(() => null),
-    fetchJson("https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=AKT-USDT")
-      .then((a) => a.data)
-      .catch(() => null),
-    fetchJson("https://api.exchange.coinbase.com/products/AKT-USD/book?level=1")
-      .catch(() => null),
-    fetchJson(
-      `https://lite-api.jup.ag/swap/v1/quote?inputMint=${AKT_MINT.toBase58()}&outputMint=${USDC_MINT.toBase58()}&amount=${amountUakt.toString()}&slippageBps=${SLIPPAGE_BPS}`,
-    ),
-  ]);
-
-  const gateAsk = Number(gate?.lowest_ask ?? NaN);
-  const gateBid = Number(gate?.highest_bid ?? NaN);
-  const kucoinAsk = Number(kucoin?.bestAsk ?? NaN);
-  const kucoinBid = Number(kucoin?.bestBid ?? NaN);
-  const coinbaseAsk = Number(coinbase?.asks?.[0]?.[0] ?? NaN);
-  const coinbaseBid = Number(coinbase?.bids?.[0]?.[0] ?? NaN);
-
-  const liveCexAsk = [coinbaseAsk, gateAsk, kucoinAsk].filter(Number.isFinite).sort((a, b) => a - b)[0];
-  const refPrice = REF_PRICE_ARG !== null ? Number(REF_PRICE_ARG) : liveCexAsk;
-  if (!Number.isFinite(refPrice) || refPrice <= 0) {
-    throw new Error("Could not determine valid reference AKT price from CEX or --ref-price");
-  }
-
-  const outUsdc = Number(jupQuote.outAmount) / 1e6;
-  const minOutUsdc = Number(jupQuote.otherAmountThreshold) / 1e6;
-  const effSellPrice = outUsdc / amountAkt;
-  const priceImpactPct = Number(jupQuote.priceImpactPct) * 100;
-
-  const grossPremiumPct = ((effSellPrice / refPrice) - 1) * 100;
-  // If --ref-price is explicitly provided (e.g. exact 500 USDC / 1330 AKT all-in cost on Coinbase),
-  // buyCostUsd is simply amountAkt * refPrice; otherwise include 0.1% CEX taker + 1 AKT withdrawal fee.
-  const buyCostUsd =
-    REF_PRICE_ARG !== null
-      ? amountAkt * refPrice
-      : amountAkt * refPrice * 1.001 + 1.01 * refPrice;
-  // On Coinbase, USDC deposit on Solana is 1:1 with $0 conversion fee; only ~$0.01 Solana gas applies.
-  const netUsdcAfterFees =
-    REF_PRICE_ARG !== null ? outUsdc - 0.01 : outUsdc * 0.999 - 0.01;
-  const netProfitUsd = netUsdcAfterFees - buyCostUsd;
-
-  const floorNetUsdc = (REF_PRICE_ARG !== null ? minOutUsdc - 0.01 : minOutUsdc * 0.999 - 0.01) - buyCostUsd;
-
-  return {
-    amountAkt,
-    amountUakt: amountUakt.toString(),
-    coinbaseAsk,
-    coinbaseBid,
-    gateAsk,
-    gateBid,
-    kucoinAsk,
-    kucoinBid,
-    refPrice,
-    buyCostUsd: +buyCostUsd.toFixed(2),
-    outUsdc: +outUsdc.toFixed(4),
-    minOutUsdc: +minOutUsdc.toFixed(4),
-    minOutUsdcMicro: BigInt(jupQuote.otherAmountThreshold),
-    effSellPrice: +effSellPrice.toFixed(6),
-    priceImpactPct: +priceImpactPct.toFixed(4),
-    grossPremiumPct: +grossPremiumPct.toFixed(4),
-    netProfitUsd: +netProfitUsd.toFixed(4),
-    floorNetUsdc: +floorNetUsdc.toFixed(4),
-    routeLabels: (jupQuote.routePlan ?? []).map((r) => r.swapInfo?.label),
-    rawQuote: jupQuote,
-  };
-}
-
-async function getAkashSinkAndWalletState(akashOwner) {
-  const comet = Comet38Client.create(new HttpClient(AKASH_RPC, 15000));
+async function loadSolana(cfg) {
+  const web3 = await importDep("@solana/web3.js");
+  const walletLib = await importDep("./solana_wallet.mjs");
+  const solanaLib = await importDep("./solana.mjs");
+  let keypair = null;
+  let owner;
   try {
-    const query = new QueryClient(comet);
-    const status = await comet.status();
-    if (status.nodeInfo.network !== CHAIN_ID) {
-      throw new Error(`Unexpected Akash chainId: ${status.nodeInfo.network}`);
+    ({ keypair } = walletLib.loadOrCreateKeypair(cfg.solanaKeypair, { create: false }));
+    owner = keypair.publicKey;
+  } catch (e) {
+    if (cfg.execute) throw new UserError(e.message);
+    if (cfg.solanaAddress) {
+      owner = new web3.PublicKey(cfg.solanaAddress);
+      log("INIT", `No Solana keypair at ${cfg.solanaKeypair}; looking at ${cfg.solanaAddress} read-only for this dry run.`);
+    } else {
+      keypair = web3.Keypair.generate();
+      owner = keypair.publicKey;
+      log("INIT", `No Solana keypair at ${cfg.solanaKeypair} and no SOLANA_ADDRESS set; using a throwaway in-memory wallet for this dry run.`);
     }
-    if (status.syncInfo.catchingUp) {
-      throw new Error("Akash RPC node is catching up");
-    }
-    const info = await comet.abciInfo();
-    const height = Math.min(status.syncInfo.latestBlockHeight, info.lastBlockHeight ?? 0);
-
-    const [stateReply, paramsReply, acctReply, balJson] = await Promise.all([
-      query.queryAbci("/akash.sink.v1.Query/State", new Uint8Array(), height),
-      query.queryAbci("/akash.sink.v1.Query/Params", new Uint8Array(), height),
-      query.queryAbci(
-        "/akash.sink.v1.Query/Account",
-        QueryAccountRequest.encode({ owner: akashOwner }).finish(),
-        height,
-      ),
-      fetchJson(`${AKASH_REST}/cosmos/bank/v1beta1/balances/${akashOwner}`),
-    ]);
-
-    const state = QueryStateResponse.decode(stateReply.value);
-    const { params } = Sink_QueryParamsResponse.decode(paramsReply.value);
-    const acct = QueryAccountResponse.decode(acctReply.value);
-
-    const uaktEntry = (balJson.balances ?? []).find((b) => b.denom === "uakt");
-    const walletUakt = BigInt(uaktEntry?.amount ?? "0");
-
-    const minPerTx = BigInt(params.minAmountPerTransfer?.amount ?? "0");
-    const maxPerTx = BigInt(params.maxAmountPerTransfer?.amount ?? "0");
-    const maxPerAcctEpoch = BigInt(params.maxEpochAmountPerAccount?.amount ?? "0");
-    const maxGlobalEpoch = BigInt(params.maxTransferAmountPerEpoch?.amount ?? "0");
-
-    const acctEpochSent = BigInt(acct.usage?.epochSent?.amount ?? "0");
-    const globalEpochSent = BigInt(state.sendUsage?.amount?.amount ?? "0");
-
-    const acctRemaining = maxPerAcctEpoch > 0n ? maxPerAcctEpoch - acctEpochSent : maxPerTx;
-    const globalRemaining = maxGlobalEpoch - globalEpochSent;
-
-    return {
-      height,
-      owner: akashOwner,
-      walletUakt,
-      walletAkt: Number(walletUakt) / 1e6,
-      enabled: Boolean(params.enabled),
-      refundsEnabled: Boolean(params.refundsEnabled),
-      epoch: state.epoch.toString(),
-      minPerTxUakt: minPerTx,
-      maxPerTxUakt: maxPerTx,
-      acctRemainingUakt: acctRemaining,
-      globalRemainingUakt: globalRemaining,
-    };
-  } finally {
-    comet.disconnect();
   }
-}
-
-async function getSolanaBridgeState(conn) {
-  const [configPda] = PublicKey.findProgramAddressSync([Buffer.from("config")], SINK_PROGRAM);
-  const [bridgePda] = PublicKey.findProgramAddressSync([Buffer.from("bridge")], SINK_PROGRAM);
-  const [cfgAcc, brAcc, slot] = await Promise.all([
-    conn.getAccountInfo(configPda, "confirmed"),
-    conn.getAccountInfo(bridgePda, "confirmed"),
-    conn.getSlot("confirmed"),
-  ]);
-  if (!cfgAcc || !brAcc) {
-    throw new Error("Missing Solana Sink program LaunchConfig or BridgeConfig PDA");
+  if (cfg.solanaAddress && owner.toBase58() !== cfg.solanaAddress) {
+    throw new UserError(
+      `The keypair at ${cfg.solanaKeypair} is wallet ${owner.toBase58()}, but SOLANA_ADDRESS / --solana-address expects ${cfg.solanaAddress}.`,
+    );
   }
-  const bridgeEnabled = cfgAcc.data[8 + 1 + 32 + 32] === 1;
-  const br = brAcc.data;
-  let o = 8 + 32;
-  const chainLen = br.readUInt32LE(o);
-  o += 4;
-  const chainId = br.subarray(o, o + chainLen).toString("utf8");
-  o += chainLen;
-  const perTransferMaxUakt = br.readBigUInt64LE(o);
-  o += 8;
-  const dailyMintCapUakt = br.readBigUInt64LE(o);
-  o += 8;
-  const vaultsLen = br.readUInt32LE(o);
-  o += 4 + vaultsLen * 32;
-  const mintDay = br.readBigUInt64LE(o);
-  o += 8;
-  const mintedTodayUakt = br.readBigUInt64LE(o);
-
-  const nowDay = BigInt(Math.floor(Date.now() / 1000 / 86400));
-  const effectiveUsed = nowDay === mintDay ? mintedTodayUakt : 0n;
-  const remainingTodayUakt = dailyMintCapUakt - effectiveUsed;
-
-  return {
-    slot,
-    bridgeEnabled,
-    chainId,
-    perTransferMaxUakt,
-    dailyMintCapUakt,
-    mintedTodayUakt: effectiveUsed,
-    remainingTodayUakt,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Step 2: Akash CLI Helpers (Address, Simulation & Broadcast)
-// ---------------------------------------------------------------------------
-function getAkashKeyAddress() {
-  const out = execFileSync(
-    AKASH_BIN,
-    ["keys", "show", AKASH_KEY, "--keyring-backend", KEYRING_BACKEND, "-a"],
-    { encoding: "utf8" },
-  ).trim();
-  if (!out.startsWith("akash1")) {
-    throw new Error(`Invalid Akash address for key ${AKASH_KEY}: ${out}`);
+  if (cfg.solanaRpc.includes("api.mainnet-beta.solana.com") && cfg.execute) {
+    log("INIT", "WARNING: using the public Solana RPC. It is rate-limited and may drop transactions; set SOLANA_RPC to a dedicated endpoint.");
   }
-  return out;
-}
-
-async function buildSignAndSimulateSinkDeposit(sender, solanaDest, amountUakt) {
-  const unsignedStr = execFileSync(
-    AKASH_BIN,
-    [
-      "tx", "sink", "deposit",
-      solanaDest,
-      `${amountUakt.toString()}uakt`,
-      "--from", AKASH_KEY,
-      "--keyring-backend", KEYRING_BACKEND,
-      "--node", AKASH_RPC,
-      "--chain-id", CHAIN_ID,
-      "--gas", "200000",
-      "--gas-prices", "0.05uakt",
-      "--generate-only",
-      "-y",
-      "-o", "json",
-    ],
-    { encoding: "utf8" },
-  );
-
-  const tmpUnsigned = `/tmp/opencode/sink_unsigned_${Date.now()}.json`;
-  const tmpSigned = `/tmp/opencode/sink_signed_${Date.now()}.json`;
-  mkdirSync("/tmp/opencode", { recursive: true });
-  writeFileSync(tmpUnsigned, unsignedStr);
-
-  execFileSync(
-    AKASH_BIN,
-    [
-      "tx", "sign", tmpUnsigned,
-      "--from", AKASH_KEY,
-      "--keyring-backend", KEYRING_BACKEND,
-      "--node", AKASH_RPC,
-      "--chain-id", CHAIN_ID,
-      "--sign-mode", "direct",
-      "--output-document", tmpSigned,
-      "-y",
-    ],
-    { encoding: "utf8" },
-  );
-
-  const txB64 = execFileSync(AKASH_BIN, ["tx", "encode", tmpSigned], {
-    encoding: "utf8",
-  }).trim();
-
-  // Simulate against REST API
-  const simRes = await fetch(`${AKASH_REST}/cosmos/tx/v1beta1/simulate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tx_bytes: txB64 }),
+  const conn = new web3.Connection(cfg.solanaRpc, "confirmed");
+  const jup = createJupiterClient({
+    inputMint: walletLib.AKT_MINT.toBase58(),
+    outputMint: walletLib.USDC_MINT.toBase58(),
+    apiKey: cfg.jupApiKey,
   });
-  const simJson = await simRes.json();
+  if (jup.usingDeprecatedHost) {
+    log("INIT", "NOTE: JUP_API_KEY is not set, so the deprecated lite-api.jup.ag is used. It is being throttled; get a free key at https://developers.jup.ag/portal.");
+  }
+  if (cfg.returnUsdcTo) {
+    try {
+      new web3.PublicKey(cfg.returnUsdcTo);
+    } catch {
+      throw new UserError(`--return-usdc-to is not a valid Solana address: ${cfg.returnUsdcTo}`);
+    }
+  }
   return {
-    unsignedTx: JSON.parse(unsignedStr),
-    signedTxPath: tmpSigned,
-    txB64,
-    simStatus: simRes.status,
-    simJson,
+    conn,
+    keypair,
+    address: owner.toBase58(),
+    jup,
+    ports: solanaLib.createSolanaPorts({ conn, keypair, owner, jupiter: jup }),
+    inspect: () => walletLib.inspectSolanaWallet(conn, owner),
+    bridgeState: () => solanaLib.getSolanaBridgeState(conn),
   };
 }
 
-async function broadcastSinkDeposit(solanaDest, amountUakt, sender) {
-  log("DEPOSIT", `Broadcasting MsgSink deposit: ${Number(amountUakt) / 1e6} AKT -> ${solanaDest}`);
-  const outStr = execFileSync(
-    AKASH_BIN,
-    [
-      "tx", "sink", "deposit",
-      solanaDest,
-      `${amountUakt.toString()}uakt`,
-      "--from", AKASH_KEY,
-      "--keyring-backend", KEYRING_BACKEND,
-      "--node", AKASH_RPC,
-      "--chain-id", CHAIN_ID,
-      "--gas", "200000",
-      "--gas-prices", "0.05uakt",
-      "--broadcast-mode", "sync",
-      "-y",
-      "-o", "json",
-    ],
-    { encoding: "utf8" },
-  );
-  const broadcastRes = JSON.parse(outStr);
-  if (broadcastRes.code && broadcastRes.code !== 0) {
-    throw new Error(`CheckTx failed (code ${broadcastRes.code}): ${broadcastRes.raw_log}`);
-  }
-  const txhash = broadcastRes.txhash;
-  log("DEPOSIT", `Broadcasted txhash=${txhash}. Waiting for block inclusion...`);
-
-  // Poll for inclusion & resolve canonical Sink transfer ID
-  for (let attempt = 1; attempt <= 30; attempt++) {
-    await sleep(3000);
-    try {
-      const txJson = await fetchJson(`${AKASH_REST}/cosmos/tx/v1beta1/txs/${txhash}`);
-      const resp = txJson.tx_response;
-      if (!resp) continue;
-      if (resp.code && resp.code !== 0) {
-        throw new Error(`DeliverTx failed (code ${resp.code}): ${resp.raw_log}`);
-      }
-      const committedHeight = BigInt(resp.height);
-      // Resolve transfer ID from x/sink QueryTransfers for this owner at committedHeight
-      const sinkId = await findOwnerTransferAtHeight(sender, committedHeight, solanaDest, amountUakt);
-      return {
-        txhash,
-        height: committedHeight.toString(),
-        gasUsed: resp.gas_used,
-        sinkId,
-      };
-    } catch (e) {
-      if (String(e.message).includes("DeliverTx failed")) throw e;
-      // Still waiting for indexing
+async function loadAkash(cfg) {
+  const akashLib = await importDep("./akash.mjs");
+  const client = akashLib.createAkashClient({
+    rpc: cfg.akashRpc,
+    rest: cfg.akashRest,
+    bin: cfg.akashBin,
+    keyName: cfg.akashKey,
+    keyringBackend: cfg.keyringBackend,
+    chainId: cfg.chainId,
+    home: cfg.akashHome,
+  });
+  // The keyring is the source of truth for the address. AKASH_ADDRESS is what you expect it
+  // to be; a dry run may fall back to it when the CLI or the key is not on this machine.
+  let address;
+  let fromKeyring = true;
+  try {
+    address = client.getKeyAddress();
+  } catch (e) {
+    if (cfg.execute || !cfg.akashAddress) {
+      throw new UserError(`${e.message}\nCould not read key "${cfg.akashKey}" from the Akash keyring (backend ${cfg.keyringBackend}).`);
     }
+    address = cfg.akashAddress;
+    fromKeyring = false;
+    log("INIT", `Akash keyring not available (${e.message.split("\n")[0]}); using AKASH_ADDRESS ${address} read-only for this dry run.`);
   }
-  throw new Error(`Timed out waiting for txhash ${txhash} to be committed`);
+  if (cfg.akashAddress && address !== cfg.akashAddress) {
+    throw new UserError(
+      `Keyring key "${cfg.akashKey}" is ${address}, but AKASH_ADDRESS / --akash-address expects ${cfg.akashAddress}.`,
+    );
+  }
+  return { client, address, fromKeyring };
 }
 
-async function findOwnerTransferAtHeight(owner, heightBig, dest, amountUakt) {
-  const comet = Comet38Client.create(new HttpClient(AKASH_RPC, 15000));
-  try {
-    const query = new QueryClient(comet);
-    const info = await comet.abciInfo();
-    const qHeight = Math.max(Number(heightBig), info.lastBlockHeight ?? Number(heightBig));
-    const reply = await query.queryAbci(
-      "/akash.sink.v1.Query/Transfers",
-      QueryTransfersRequest.encode(
-        QueryTransfersRequest.fromPartial({
-          owner,
-          pagination: { limit: 10n, reverse: true },
+function loadCoinbase(cfg, { required }) {
+  const credentials = loadCoinbaseCredentials({ keyFile: cfg.coinbaseKeyFile });
+  if (!credentials && required) {
+    throw new UserError(
+      `No Coinbase API key found. Put the CDP key JSON at ${cfg.coinbaseKeyFile} (chmod 600) or set ` +
+        `COINBASE_API_KEY_NAME / COINBASE_API_PRIVATE_KEY. The key must be ECDSA with view + trade + transfer.`,
+    );
+  }
+  return createCoinbaseClient({
+    credentials,
+    productId: cfg.product,
+    travelRule: buildTravelRule({ name: cfg.cbBeneficiaryName, country: cfg.cbBeneficiaryCountry }),
+  });
+}
+
+/** Live bridge + wallet snapshot from both chains. */
+async function fetchSnapshot(akash, sol) {
+  const [akState, solBridge, solWallet] = await Promise.all([
+    akash.client.getSinkAndWalletState(akash.address),
+    sol.bridgeState(),
+    sol.inspect(),
+  ]);
+  return { akState, solBridge, solWallet };
+}
+
+function buildPorts({ store, akash = null, sol, cb = null, cfg }) {
+  const ports = {
+    store,
+    log,
+    now: Date.now,
+    sleep,
+    uuid: randomUUID,
+    jup: { quote: (amountUakt, slippageBps) => sol.jup.quote(amountUakt, slippageBps) },
+    sol: sol.ports,
+  };
+  if (akash) {
+    ports.akash = {
+      getBalanceUakt: () => akash.client.getBalanceUakt(akash.address),
+      getAccount: () => akash.client.getAccount(akash.address),
+      getHeight: () => akash.client.getHeight(),
+      signDeposit: async (args) => akash.client.signDeposit(args),
+      broadcast: (txBytesB64) => akash.client.broadcast(txBytesB64),
+      findTx: (txHash) => akash.client.findTx(txHash),
+      getTransferState: (sinkId) => akash.client.getTransferState(sinkId),
+    };
+    ports.bridge = {
+      check: async (amountUakt) =>
+        evaluateBridge(await fetchSnapshot(akash, sol), amountUakt, {
+          requireBalance: true,
+          minSolLamports: cfg.minSolLamports,
         }),
-      ).finish(),
-      qHeight,
-    );
-    const decoded = QueryTransfersResponse.decode(reply.value);
-    for (const t of decoded.transfers) {
-      if (
-        t.id &&
-        BigInt(t.id.height) === heightBig &&
-        t.data?.dest === dest &&
-        BigInt(t.data?.amount?.amount ?? "0") === amountUakt
-      ) {
-        return {
-          owner: t.id.owner,
-          height: BigInt(t.id.height).toString(),
-          sequence: BigInt(t.id.sequence).toString(),
-          canonical: `${t.id.owner}/${t.id.height}/${t.id.sequence}`,
-        };
-      }
-    }
-    // Fallback to sequence 1 if sole deposit from this owner in block
-    return {
-      owner,
-      height: heightBig.toString(),
-      sequence: "1",
-      canonical: `${owner}/${heightBig.toString()}/1`,
-    };
-  } finally {
-    comet.disconnect();
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Step 3: Cross-Chain Mint Watcher (Solana PDA + Akash Settlement)
-// ---------------------------------------------------------------------------
-function deriveTransferStatusPda(owner, height, sequence) {
-  const { data: ownerRaw, prefix } = fromBech32(owner, 1023);
-  if (prefix !== "akash") throw new Error(`Invalid owner prefix: ${prefix}`);
-  const nonce = createHash("sha256").update(Buffer.from(ownerRaw)).digest();
-  const heightLe = Buffer.alloc(8);
-  heightLe.writeBigUInt64LE(BigInt(height));
-  const seqLe = Buffer.alloc(8);
-  seqLe.writeBigUInt64LE(BigInt(sequence));
-  return PublicKey.findProgramAddressSync(
-    [Buffer.from("transfer"), nonce, heightLe, seqLe],
-    SINK_PROGRAM,
-  )[0];
-}
-
-function decodeTransferStatusAccount(data) {
-  // Layout from contracts/solana/programs/akt/src/state.rs:
-  // 8 disc + 4 owner_len + owner_bytes + 8 height + 8 sequence + 8 proof_height + 8 resolved_at_slot + 1 outcome_tag
-  let o = 8;
-  const ownerLen = data.readUInt32LE(o);
-  o += 4 + ownerLen;
-  const height = data.readBigUInt64LE(o);
-  o += 8;
-  const sequence = data.readBigUInt64LE(o);
-  o += 8;
-  const proofHeight = data.readBigUInt64LE(o);
-  o += 8;
-  const resolvedAtSlot = data.readBigUInt64LE(o);
-  o += 8;
-  const tag = data[o];
-  o += 1;
-  if (tag === 0) {
-    const amount = data.readBigUInt64LE(o);
-    o += 8;
-    const recipient = new PublicKey(data.subarray(o, o + 32)).toBase58();
-    return {
-      outcome: "Minted",
-      amountUakt: amount.toString(),
-      recipient,
-      height: height.toString(),
-      sequence: sequence.toString(),
-      proofHeight: proofHeight.toString(),
-      resolvedAtSlot: resolvedAtSlot.toString(),
     };
   }
-  const voidReason = data[o] === 0 ? "InvalidRecipient" : "Governance";
+  if (cb) {
+    ports.cb = {
+      placeFokBuy: (a) => cb.placeFokBuy(a),
+      findOrderByClientId: (a) => cb.findOrderByClientId(a),
+      getOrder: (id) => cb.getOrder(id),
+      getAktAvailableUakt: () => cb.getAktAvailableUakt(),
+      findSendByIdem: (idem) => cb.findSendByIdem(idem),
+      sendAkt: (a) => cb.sendAkt(a),
+      getSend: (id) => cb.getSend(id),
+    };
+  }
+  return ports;
+}
+
+const cycleSettings = (cfg, akashAddress, solanaAddress) => ({
+  stateVersion: STATE_VERSION,
+  productId: cfg.product,
+  akashAddress,
+  solanaAddress,
+  returnUsdcTo: cfg.returnUsdcTo,
+  swapSlippageBps: cfg.swapSlippageBps,
+  cushionBps: cfg.cushionBps,
+  gateMinNetMicro: cfg.gateMinNetMicro,
+  floorMarginMicro: cfg.floorMarginMicro,
+  maxImpactBps: cfg.maxImpactBps,
+});
+
+const cycleTiming = (cfg) => ({ maxHoldMs: cfg.maxHoldMs, maxSwapWaitMs: cfg.maxSwapWaitMs });
+
+// ---------------------------------------------------------------------------
+// Running a cycle and reporting how it ended
+// ---------------------------------------------------------------------------
+let cycleInFlight = false;
+
+function summarize(st) {
+  const sec = (a, b) => (a && b ? `${Math.round((Number(b) - Number(a)) / 1000)}s` : "n/a");
   return {
-    outcome: "Voided",
-    voidReason,
-    height: height.toString(),
-    sequence: sequence.toString(),
-    proofHeight: proofHeight.toString(),
-    resolvedAtSlot: resolvedAtSlot.toString(),
-  };
-}
-
-async function waitForSolanaMint(conn, solanaPubkey, sinkId, timeoutSeconds = 900) {
-  const pda = deriveTransferStatusPda(sinkId.owner, sinkId.height, sinkId.sequence);
-  log("MINT-WATCH", `Watching Solana TransferStatus PDA ${pda.toBase58()} for ${sinkId.canonical}...`);
-  const started = Date.now();
-
-  while ((Date.now() - started) / 1000 < timeoutSeconds) {
-    let pdaInfo = null;
-    let walletInfo = null;
-    try {
-      [pdaInfo, walletInfo] = await Promise.all([
-        conn.getAccountInfo(pda, "confirmed"),
-        inspectSolanaWallet(conn, solanaPubkey),
-      ]);
-    } catch (rpcErr) {
-      log("MINT-WATCH", `Transient Solana RPC error (will retry in 5s): ${rpcErr.message}`);
-      await sleep(5000);
-      continue;
-    }
-
-    if (pdaInfo && pdaInfo.data.length >= 45) {
-      const decoded = decodeTransferStatusAccount(pdaInfo.data);
-      const elapsedSec = ((Date.now() - started) / 1000).toFixed(1);
-      if (decoded.outcome === "Minted") {
-        log("MINT-WATCH", `MINT CONFIRMED on Solana in ${elapsedSec}s!`, {
-          pda: pda.toBase58(),
-          ...decoded,
-          solAktBalance: walletInfo.aktBalance,
-        });
-        return { pda: pda.toBase58(), ...decoded, walletInfo };
-      }
-      throw new Error(`Transfer ${sinkId.canonical} was VOIDED on Solana: ${decoded.voidReason}`);
-    }
-
-    const elapsed = Math.floor((Date.now() - started) / 1000);
-    if (elapsed % 15 === 0) {
-      log(
-        "MINT-WATCH",
-        `Still waiting (${elapsed}s elapsed; median is ~134s). Current Solana AKT balance: ${walletInfo.aktBalance} AKT`,
-      );
-    }
-    await sleep(5000);
-  }
-  throw new Error(`Timed out after ${timeoutSeconds}s waiting for Solana mint of ${sinkId.canonical}`);
-}
-
-// ---------------------------------------------------------------------------
-// Step 4: Solana Jupiter v1 Swap (AKT -> USDC) & Optional Return Transfer
-// ---------------------------------------------------------------------------
-async function buildAndExecuteJupiterSwap(conn, keypair, amountUakt, minAcceptableUsdcMicro, dryRun) {
-  const quoteUrl = `https://lite-api.jup.ag/swap/v1/quote?inputMint=${AKT_MINT.toBase58()}&outputMint=${USDC_MINT.toBase58()}&amount=${amountUakt.toString()}&slippageBps=${SLIPPAGE_BPS}`;
-  const quote = await fetchJson(quoteUrl);
-
-  const outMicro = BigInt(quote.outAmount);
-  const thresholdMicro = BigInt(quote.otherAmountThreshold);
-
-  if (thresholdMicro < minAcceptableUsdcMicro) {
-    throw new Error(
-      `Jupiter quote slippage floor (${Number(thresholdMicro) / 1e6} USDC) is below minimum acceptable floor (${Number(minAcceptableUsdcMicro) / 1e6} USDC). Aborting swap to protect capital!`,
-    );
-  }
-
-  const swapRes = await fetchJson("https://lite-api.jup.ag/swap/v1/swap", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      quoteResponse: quote,
-      userPublicKey: keypair.publicKey.toBase58(),
-      wrapAndUnwrapSol: true,
-      dynamicComputeUnitLimit: true,
-      prioritizationFeeLamports: {
-        priorityLevelWithMaxLamports: {
-          maxLamports: 500_000, // cap priority fee at 0.0005 SOL (~$0.08)
-          priorityLevel: "veryHigh",
-        },
-      },
-    }),
-  });
-
-  if (swapRes.simulationError) {
-    log("SWAP-BUILD", "Note: Jupiter pre-simulation warning (expected if wallet has 0 AKT/SOL in dry-run):", swapRes.simulationError);
-  }
-
-  const vtx = VersionedTransaction.deserialize(Buffer.from(swapRes.swapTransaction, "base64"));
-  vtx.sign([keypair]);
-
-  if (dryRun) {
-    return {
-      dryRun: true,
-      inAkt: Number(amountUakt) / 1e6,
-      expectedOutUsdc: Number(outMicro) / 1e6,
-      minOutUsdc: Number(thresholdMicro) / 1e6,
-      serializedBytes: vtx.serialize().length,
-      lastValidBlockHeight: swapRes.lastValidBlockHeight,
-      prioritizationFeeLamports: swapRes.prioritizationFeeLamports,
-    };
-  }
-
-  log("SWAP-EXEC", `Sending signed Jupiter swap tx (${Number(amountUakt) / 1e6} AKT -> ~${Number(outMicro) / 1e6} USDC)...`);
-  const rawTx = vtx.serialize();
-  const sig = await conn.sendRawTransaction(rawTx, {
-    skipPreflight: false,
-    maxRetries: 3,
-    preflightCommitment: "confirmed",
-  });
-  log("SWAP-EXEC", `Submitted Solana swap signature: ${sig}. Confirming...`);
-
-  const latestBh = await conn.getLatestBlockhash("confirmed");
-  const confirmation = await conn.confirmTransaction(
-    {
-      signature: sig,
-      blockhash: latestBh.blockhash,
-      lastValidBlockHeight: swapRes.lastValidBlockHeight ?? latestBh.lastValidBlockHeight,
+    cycleId: st.cycleId,
+    mode: st.mode,
+    phase: st.phase,
+    bridgedAkt: st.deposit?.amountUakt ? fmtAkt(st.deposit.amountUakt) : st.mint?.amountUakt ? fmtAkt(st.mint.amountUakt) : null,
+    costUsdc: st.costMicro != null ? fmtUsd(st.costMicro) : null,
+    proceedsUsdc: st.swap?.outMicro != null ? fmtUsd(st.swap.outMicro) : null,
+    netUsdc: st.netMicro != null ? fmtUsd(st.netMicro) : null,
+    returnedUsdc: st.ret?.amountMicro != null && st.phase === "DONE" ? fmtUsd(st.ret.amountMicro) : null,
+    timings: {
+      withdrawal: sec(st.withdraw?.submittedAtMs, st.withdraw?.arrivedAtMs),
+      depositInclusion: sec(st.deposit?.signedAtMs, st.deposit?.committedAtMs),
+      bridgeMint: sec(st.deposit?.committedAtMs, st.mint?.confirmedAtMs),
+      swap: sec(st.swap?.submittedAtMs, st.swap?.completedAtMs),
     },
-    "confirmed",
-  );
-  if (confirmation.value.err) {
-    throw new Error(`Solana swap transaction failed: ${JSON.stringify(confirmation.value.err)}`);
-  }
-
-  const postWallet = await inspectSolanaWallet(conn, keypair.publicKey);
-  log("SWAP-EXEC", `Swap confirmed! New USDC balance: ${postWallet.usdcBalance} USDC`, {
-    signature: sig,
-    explorer: `https://solscan.io/tx/${sig}`,
-    usdcBalance: postWallet.usdcBalance,
-    aktBalance: postWallet.aktBalance,
-  });
-
-  return {
-    dryRun: false,
-    signature: sig,
-    expectedOutUsdc: Number(outMicro) / 1e6,
-    postUsdcBalance: postWallet.usdcBalance,
-    postUsdcMicro: postWallet.usdcBalanceMicro,
+    transferId: st.deposit?.sinkId?.canonical ?? null,
+    swapSignature: st.swap?.signature ?? null,
+    returnSignature: st.ret?.signature ?? null,
+    abortReason: st.abortReason ?? null,
   };
 }
 
-async function returnUsdcToAddress(conn, keypair, destAddressStr, amountMicro, dryRun) {
-  const destOwner = new PublicKey(destAddressStr);
-  const srcAta = getAssociatedTokenAddressSync(USDC_MINT, keypair.publicKey, false, TOKEN_PROGRAM_ID);
-  const dstAta = getAssociatedTokenAddressSync(USDC_MINT, destOwner, true, TOKEN_PROGRAM_ID);
-
-  if (dryRun) {
-    return {
-      dryRun: true,
-      fromAta: srcAta.toBase58(),
-      toOwner: destOwner.toBase58(),
-      toAta: dstAta.toBase58(),
-      amountUsdc: Number(amountMicro) / 1e6,
-    };
+async function runLoadedCycle(ports, cfg) {
+  cycleInFlight = true;
+  try {
+    const final = await runCycle(ports, cycleTiming(cfg));
+    log("SUMMARY", `Cycle ${final.phase}.`, summarize(final));
+    return final;
+  } catch (e) {
+    if (e instanceof CycleHaltedError) {
+      log("HALTED", `The cycle needs you: ${e.message}`, {
+        haltedIn: e.haltedFrom,
+        stateFile: ports.store.file,
+        journal: ports.store.journalFile,
+        next: "Resolve the cause, then run again with --execute --resume. If you settled the cycle by hand, use --execute --abandon-cycle.",
+      });
+    } else {
+      log("ERROR", `The cycle stopped on an error; its state is saved. Continue with --execute --resume.`, {
+        phase: ports.store.state?.phase,
+        error: e.message,
+      });
+    }
+    throw e;
+  } finally {
+    cycleInFlight = false;
   }
+}
 
-  const tx = new Transaction();
-  tx.add(
-    createAssociatedTokenAccountIdempotentInstruction(
-      keypair.publicKey,
-      dstAta,
-      destOwner,
-      USDC_MINT,
-      TOKEN_PROGRAM_ID,
-    ),
-    createTransferCheckedInstruction(
-      srcAta,
-      USDC_MINT,
-      dstAta,
-      keypair.publicKey,
-      amountMicro,
-      6,
-      [],
-      TOKEN_PROGRAM_ID,
-    ),
-  );
-  const bh = await conn.getLatestBlockhash("confirmed");
-  tx.recentBlockhash = bh.blockhash;
-  tx.feePayer = keypair.publicKey;
-  tx.sign(keypair);
-
-  const sig = await conn.sendRawTransaction(tx.serialize(), { preflightCommitment: "confirmed" });
-  await conn.confirmTransaction({ signature: sig, ...bh }, "confirmed");
-  log("USDC-RETURN", `Returned ${Number(amountMicro) / 1e6} USDC to ${destOwner.toBase58()} (sig: ${sig})`);
-  return { dryRun: false, signature: sig, toOwner: destOwner.toBase58(), amountUsdc: Number(amountMicro) / 1e6 };
+function refuseIfBusy(store, existing, cfg) {
+  if (!existing || !store.isActive(existing)) return;
+  const msg =
+    `An unfinished cycle (${existing.cycleId ?? "?"}, phase ${existing.phase}) is recorded in ${store.file}. ` +
+    `Finish it with --execute --resume, or retire it with --execute --abandon-cycle.`;
+  if (cfg.execute) throw new UserError(msg);
+  log("INIT", `NOTE: ${msg} (ignored for this dry run)`);
 }
 
 // ---------------------------------------------------------------------------
-// Main Orchestrator
+// Manual cycle (AKT already bought and withdrawn by hand)
 // ---------------------------------------------------------------------------
-async function main() {
-  const akashAddress = getAkashKeyAddress();
-  const { keypair: solKeypair, path: solPath } = loadOrCreateKeypair(SOLANA_KP_PATH);
-  const solConn = new Connection(SOLANA_RPC, "confirmed");
+async function estimateCost(cfg, amountUakt) {
+  if (cfg.refPriceMicro !== null) {
+    return { costMicro: notionalMicro(amountUakt, cfg.refPriceMicro), source: `--ref-price ${formatDecimal(cfg.refPriceMicro, 6, 4)}` };
+  }
+  // Dry-run estimate only: what buying this size on Coinbase would cost right now.
+  const cb = loadCoinbase(cfg, { required: false });
+  const book = await cb.getOrderBook({ limit: 50 });
+  const fill = fillFromAsks(book.asks, amountUakt);
+  if (!fill.ok) throw new UserError(`Coinbase book shows only ${fmtAkt(fill.availableUakt)} AKT; pass --ref-price instead.`);
+  let feePpm = cfg.takerFeePpm;
+  let feeNote = "--taker-fee-pct";
+  if (feePpm === null && cb.hasCredentials) {
+    feePpm = (await cb.getFeeTier()).takerFeePpm;
+    feeNote = "your Coinbase fee tier";
+  }
+  if (feePpm === null) {
+    feePpm = 6000n;
+    feeNote = "ASSUMED 0.60% taker fee (pass --taker-fee-pct or --ref-price for a real number)";
+  }
+  return {
+    costMicro: fill.costMicro + feeMicro(fill.costMicro, feePpm),
+    source: `Coinbase depth VWAP over ${fill.levelsUsed} level(s) + ${feeNote}`,
+  };
+}
 
-  log("INIT", "Loaded wallets & configuration", {
-    mode: DRY_RUN ? "DRY-RUN (no broadcast)" : "LIVE EXECUTION",
-    akashAddress,
-    solanaAddress: solKeypair.publicKey.toBase58(),
-    solanaKeypairPath: solPath,
-    minPremiumPct: MIN_PREMIUM_PCT,
-    minNetUsd: MIN_NET_USD,
-    slippageBps: SLIPPAGE_BPS,
-    returnUsdcTo: RETURN_USDC_TO,
+async function runManual(cfg, store, existing) {
+  refuseIfBusy(store, existing, cfg);
+  const sol = await loadSolana(cfg);
+  const akash = await loadAkash(cfg);
+  log("INIT", "Manual cycle", {
+    mode: cfg.dryRun ? "DRY-RUN (nothing is broadcast)" : "LIVE",
+    akashAddress: akash.address,
+    solanaAddress: sol.address,
+    returnUsdcTo: cfg.returnUsdcTo,
+    cushionBps: cfg.cushionBps,
+    slippageBps: cfg.swapSlippageBps,
+    minNetUsd: fmtUsd(cfg.minNetMicro),
   });
 
-  // Handle --swap-only mode
-  if (SWAP_ONLY) {
-    const solWallet = await inspectSolanaWallet(solConn, solKeypair.publicKey);
-    const swapUakt =
-      AMOUNT_ARG === "max" && BigInt(solWallet.aktBalanceUakt) > 0n
-        ? BigInt(solWallet.aktBalanceUakt)
-        : BigInt(Math.round(Number(AMOUNT_ARG === "max" ? 1000 : AMOUNT_ARG) * 1e6));
-    const mkt = await getMarketSnapshot(swapUakt);
-    log("SWAP-ONLY", "Market snapshot for Solana swap", {
-      inAkt: mkt.amountAkt,
-      outUsdc: mkt.outUsdc,
-      minOutUsdc: mkt.minOutUsdc,
-      grossPremiumPct: mkt.grossPremiumPct,
-      netProfitUsd: mkt.netProfitUsd,
-    });
-    const minFloorMicro = (mkt.minOutUsdcMicro * 9990n) / 10000n;
-    const res = await buildAndExecuteJupiterSwap(solConn, solKeypair, swapUakt, minFloorMicro, DRY_RUN);
-    log("SWAP-ONLY", "Swap Result", res);
-    if (RETURN_USDC_TO) {
-      const retMicro = DRY_RUN ? minFloorMicro : BigInt(res.postUsdcMicro);
-      const retRes = await returnUsdcToAddress(solConn, solKeypair, RETURN_USDC_TO, retMicro, DRY_RUN);
-      log("SWAP-ONLY", "USDC Return Result", retRes);
-    }
-    return;
-  }
-
-  // Handle --resume if a deposit is already in flight
-  const existingState = RESUME ? loadState() : null;
-  if (existingState && existingState.phase === "DEPOSIT_COMMITTED" && existingState.sinkId) {
-    log("RESUME", `Resuming from DEPOSIT_COMMITTED for ${existingState.sinkId.canonical}`, existingState);
-    const mintResult = await waitForSolanaMint(solConn, solKeypair.publicKey, existingState.sinkId);
-    saveState({ phase: "MINT_CONFIRMED", mintResult });
-
-    const mintedUakt = BigInt(mintResult.amountUakt);
-    const minFloorMicro = BigInt(existingState.minFloorUsdcMicro ?? "0");
-    const swapResult = await buildAndExecuteJupiterSwap(solConn, solKeypair, mintedUakt, minFloorMicro, DRY_RUN);
-    saveState({ phase: "SWAP_COMPLETED", swapResult });
-
-    if (RETURN_USDC_TO && !DRY_RUN) {
-      const retResult = await returnUsdcToAddress(
-        solConn,
-        solKeypair,
-        RETURN_USDC_TO,
-        BigInt(swapResult.postUsdcMicro),
-        DRY_RUN,
-      );
-      saveState({ phase: "COMPLETED_WITH_RETURN", retResult });
-    }
-    return;
-  }
-
-  // Wait-for-funds polling loop (or single pass)
-  let akState, solBridge, solWallet, market, amountUakt;
-  while (true) {
+  let snap;
+  let failures = 0;
+  for (;;) {
     try {
-      [akState, solBridge, solWallet] = await Promise.all([
-        getAkashSinkAndWalletState(akashAddress),
-        getSolanaBridgeState(solConn),
-        inspectSolanaWallet(solConn, solKeypair.publicKey),
+      const snapshot = await fetchSnapshot(akash, sol);
+      const { walletUakt, minPerTxUakt } = snapshot.akState;
+      const amountUakt = cfg.amountMax
+        ? walletUakt > GAS_RESERVE_UAKT + minPerTxUakt
+          ? walletUakt - GAS_RESERVE_UAKT
+          : minPerTxUakt
+        : cfg.amountUakt;
+      const [quote, cost] = await Promise.all([
+        sol.jup.quote(amountUakt, cfg.swapSlippageBps),
+        estimateCost(cfg, amountUakt),
       ]);
-
-      if (AMOUNT_ARG === "max") {
-        amountUakt =
-          akState.walletUakt > GAS_RESERVE_UAKT + akState.minPerTxUakt
-            ? akState.walletUakt - GAS_RESERVE_UAKT
-            : akState.minPerTxUakt;
-      } else {
-        amountUakt = BigInt(Math.round(Number(AMOUNT_ARG) * 1e6));
-      }
-
-      market = await getMarketSnapshot(amountUakt);
-    } catch (pollErr) {
-      if (!WAIT_FOR_FUNDS) throw pollErr;
-      log("WAIT", `Transient polling error (retrying in 10s): ${pollErr.message}`);
-      await sleep(10000);
+      const floorMicro = cost.costMicro + cfg.floorMarginMicro;
+      const bridge = evaluateBridge(snapshot, amountUakt, { requireBalance: true, minSolLamports: cfg.minSolLamports });
+      const premiumBps = ((quote.outMicro - cost.costMicro) * 10_000n) / cost.costMicro;
+      const checks = {
+        ...bridge.checks,
+        profitAfterCushion: gatePasses({
+          outMicro: quote.outMicro,
+          costMicro: floorMicro,
+          minProfitMicro: cfg.minNetMicro,
+          cushionBps: cfg.cushionBps,
+        }),
+        premiumAboveMinimum: premiumBps >= cfg.minPremiumBps,
+        priceImpactAcceptable: quote.priceImpactBps <= cfg.maxImpactBps,
+      };
+      snap = { snapshot, amountUakt, quote, cost, floorMicro, premiumBps, checks };
+      failures = 0;
+    } catch (e) {
+      if (!cfg.waitForFunds || e instanceof UserError) throw e;
+      failures += 1;
+      if (failures > 30) throw new Error(`Giving up after ${failures} consecutive polling errors; last: ${e.message}`);
+      log("WAIT", `Polling error (${failures}/30, retrying in 5s): ${e.message}`);
+      await sleep(5_000);
       continue;
     }
-
-    const hasAkashFunds = akState.walletUakt >= amountUakt + GAS_RESERVE_UAKT;
-    const hasSolGas = solWallet.solBalance >= MIN_SOL_GAS;
-    const premiumOk =
-      market.grossPremiumPct >= MIN_PREMIUM_PCT && market.netProfitUsd >= MIN_NET_USD;
-
-    if (!WAIT_FOR_FUNDS || (hasAkashFunds && hasSolGas && premiumOk)) {
-      break;
-    }
-
+    const failing = Object.entries(snap.checks).filter(([, ok]) => !ok).map(([k]) => k);
+    if (!cfg.waitForFunds || failing.length === 0) break;
     log(
       "WAIT",
-      `Waiting for conditions: akashBalance=${akState.walletAkt.toFixed(2)}/${(Number(amountUakt + GAS_RESERVE_UAKT) / 1e6).toFixed(2)} AKT | solGas=${solWallet.solBalance.toFixed(4)}/${MIN_SOL_GAS} SOL | premium=${market.grossPremiumPct.toFixed(2)}% (net $${market.netProfitUsd.toFixed(2)})`,
+      `Not ready (${failing.join(", ")}): Akash balance ${fmtAkt(snap.snapshot.akState.walletUakt)} AKT, ` +
+        `quote ${fmtUsd(snap.quote.outMicro)} vs cost ${fmtUsd(snap.cost.costMicro)} USDC`,
     );
-    await sleep(10000);
+    await sleep(5_000);
   }
 
-  // Comprehensive Preflight Report
-  const checks = {
-    akashSinkEnabled: akState.enabled,
-    solanaBridgeEnabled: solBridge.bridgeEnabled,
-    solanaRecipientValid: solWallet.sinkRecipientValid,
-    amountAboveMin: amountUakt >= akState.minPerTxUakt,
-    amountBelowMax: amountUakt <= akState.maxPerTxUakt && amountUakt <= solBridge.perTransferMaxUakt,
-    akashQuotaHeadroomOk:
-      amountUakt <= akState.acctRemainingUakt && amountUakt <= akState.globalRemainingUakt,
-    solanaCapHeadroomOk: amountUakt <= solBridge.remainingTodayUakt,
-    akashBalanceEnough: akState.walletUakt >= amountUakt + GAS_RESERVE_UAKT,
-    solanaGasEnough: solWallet.solBalance >= MIN_SOL_GAS,
-    premiumAboveThreshold: market.grossPremiumPct >= MIN_PREMIUM_PCT,
-    netProfitAboveThreshold: market.netProfitUsd >= MIN_NET_USD,
-    priceImpactAcceptable: market.priceImpactPct <= 2.5,
-  };
-
-  log("PREFLIGHT", "Live bridge, wallet & market checks", {
+  const { snapshot, amountUakt, quote, cost, floorMicro, premiumBps, checks } = snap;
+  const failing = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+  log("PREFLIGHT", failing.length ? `Failing: ${failing.join(", ")}` : "All checks pass", {
     checks,
     market: {
-      amountAkt: market.amountAkt,
-      refPriceUsd: market.refPrice,
-      buyCostUsd: market.buyCostUsd,
-      coinbaseAsk: market.coinbaseAsk,
-      gateAsk: market.gateAsk,
-      kucoinAsk: market.kucoinAsk,
-      jupEffSellPrice: market.effSellPrice,
-      jupOutUsdc: market.outUsdc,
-      jupMinOutUsdc: market.minOutUsdc,
-      priceImpactPct: market.priceImpactPct,
-      grossPremiumPct: market.grossPremiumPct,
-      netProfitUsd: market.netProfitUsd,
-      floorNetUsdc: market.floorNetUsdc,
-      route: market.routeLabels,
+      amountAkt: fmtAkt(amountUakt),
+      costUsdc: fmtUsd(cost.costMicro),
+      costSource: cost.source,
+      floorUsdc: fmtUsd(floorMicro),
+      solanaQuoteUsdc: fmtUsd(quote.outMicro),
+      swapMinimumUsdc: fmtUsd(quote.thresholdMicro),
+      netAtQuoteUsdc: fmtUsd(quote.outMicro - cost.costMicro),
+      premiumPct: (Number(premiumBps) / 100).toFixed(2),
+      priceImpactBps: quote.priceImpactBps,
+      route: quote.routeLabels,
     },
     wallets: {
-      akashAddress,
-      akashBalanceAkt: akState.walletAkt,
-      requiredAkt: Number(amountUakt + GAS_RESERVE_UAKT) / 1e6,
-      solanaAddress: solWallet.address,
-      solanaAktAta: solWallet.aktAta,
-      solanaUsdcAta: solWallet.usdcAta,
-      solanaSolBalance: solWallet.solBalance,
-      requiredSolGas: MIN_SOL_GAS,
+      akashBalanceAkt: fmtAkt(snapshot.akState.walletUakt),
+      requiredAkt: fmtAkt(amountUakt + GAS_RESERVE_UAKT),
+      solanaSol: snapshot.solWallet.solBalance,
+      solanaAkt: snapshot.solWallet.aktBalance,
     },
   });
 
-  // In DRY_RUN mode: simulate Akash MsgSink + build/sign Solana Jupiter swap
-  if (DRY_RUN) {
-    const sim = await buildSignAndSimulateSinkDeposit(
-      akashAddress,
-      solWallet.address,
-      amountUakt,
-    );
-    const minFloorMicro = (market.minOutUsdcMicro * 9990n) / 10000n;
-    const swapDry = await buildAndExecuteJupiterSwap(
-      solConn,
-      solKeypair,
-      amountUakt,
-      minFloorMicro,
-      true,
-    );
-    const returnDry = RETURN_USDC_TO
-      ? await returnUsdcToAddress(solConn, solKeypair, RETURN_USDC_TO, minFloorMicro, true)
-      : null;
-
-    log("DRY-RUN-SUMMARY", "End-to-end simulation completed (no transactions broadcasted)", {
-      akashDepositSimulation: {
-        msgType: sim.unsignedTx.body?.messages?.[0]?.["@type"],
-        dest: sim.unsignedTx.body?.messages?.[0]?.dest,
-        amount: sim.unsignedTx.body?.messages?.[0]?.amount,
-        httpStatus: sim.simStatus,
-        response: sim.simJson,
-      },
-      solanaJupiterSwapBuild: swapDry,
-      usdcReturnBuild: returnDry,
-      readyForLiveExecution: Object.values(checks).every(Boolean),
-      missingForLiveExecution: Object.entries(checks)
-        .filter(([, ok]) => !ok)
-        .map(([k]) => k),
+  if (cfg.dryRun) {
+    const rehearsal = {};
+    if (!akash.fromKeyring) {
+      rehearsal.deposit = "skipped: the Akash keyring is not available on this machine";
+    } else {
+      try {
+        const [account, height] = await Promise.all([akash.client.getAccount(akash.address), akash.client.getHeight()]);
+        const signed = akash.client.signDeposit({
+          dest: sol.address,
+          amountUakt,
+          accountNumber: account.accountNumber,
+          sequence: account.sequence,
+          timeoutHeight: height + 25,
+        });
+        rehearsal.deposit = {
+          message: signed.unsignedTx.body.messages[0],
+          txHash: signed.txHash,
+          simulate: await akash.client.simulate(signed.txBytesB64),
+          note: "built and signed in memory only: not broadcast, not written to disk, expires in ~25 blocks",
+        };
+      } catch (e) {
+        rehearsal.deposit = { error: e.message };
+      }
+    }
+    try {
+      const built = await sol.ports.buildSwap(quote, { allowSimulationFailure: true });
+      rehearsal.swap = {
+        bytes: Buffer.from(built.rawTxB64, "base64").length,
+        lastValidBlockHeight: built.lastValidBlockHeight,
+        simulation: built.simulationError ?? "ok",
+        sendableAgainstFloor: swapSendable({ thresholdMicro: quote.thresholdMicro, floorMicro }),
+        note: "not sent; a simulation error is expected while the wallet holds no bridged AKT",
+      };
+    } catch (e) {
+      rehearsal.swap = { error: e.message };
+    }
+    rehearsal.usdcReturn = cfg.returnUsdcTo ? { to: cfg.returnUsdcTo, amount: "the wallet's USDC balance after the swap" } : "not requested";
+    log("DRY-RUN-SUMMARY", "Rehearsal finished; nothing was broadcast and no state was written.", {
+      ...rehearsal,
+      readyForLiveExecution: failing.length === 0,
+      missingForLiveExecution: failing,
     });
+    akash.client.close();
     return;
   }
 
-  // LIVE mode: enforce all safety checks strictly before broadcasting
-  const failedChecks = Object.entries(checks)
-    .filter(([, ok]) => !ok)
-    .map(([k]) => k);
-  if (failedChecks.length > 0) {
-    throw new Error(
-      `LIVE execution blocked by failed preflight check(s): ${failedChecks.join(", ")}`,
-    );
-  }
+  if (failing.length > 0) throw new UserError(`Live run blocked by failed check(s): ${failing.join(", ")}`);
 
-  // Lock in capital protection floor: never accept less than cost + $1 even if price moves during the 134s bridge window
-  const breakEvenUsdc = market.amountAkt * market.refPrice * 1.002 + 0.5;
-  const minFloorUsdcMicro = BigInt(Math.floor(Math.max(breakEvenUsdc, market.minOutUsdc * 0.995) * 1e6));
-
-  saveState({
-    phase: "STARTING_DEPOSIT",
-    amountUakt: amountUakt.toString(),
-    solanaDest: solWallet.address,
-    refPrice: market.refPrice,
-    expectedOutUsdc: market.outUsdc,
-    minFloorUsdcMicro: minFloorUsdcMicro.toString(),
+  store.acquireLock();
+  store.begin({
+    mode: "manual",
+    phase: "FUNDS_ON_AKASH",
+    ...cycleSettings(cfg, akash.address, sol.address),
+    amountUakt,
+    costMicro: cost.costMicro,
+    floorMicro,
+    deposit: { amountUakt },
+    entry: { quoteOutMicro: quote.outMicro, premiumBps, costSource: cost.source },
   });
-
-  // 1. Broadcast Akash Sink Deposit
-  const depResult = await broadcastSinkDeposit(solWallet.address, amountUakt, akashAddress);
-  saveState({
-    phase: "DEPOSIT_COMMITTED",
-    depositTxhash: depResult.txhash,
-    depositHeight: depResult.height,
-    sinkId: depResult.sinkId,
-  });
-  log("DEPOSIT", `Committed on Akash! Record ID: ${depResult.sinkId.canonical}`, depResult);
-
-  // 2. Wait for Solana Mint (~134s median)
-  const mintResult = await waitForSolanaMint(solConn, solKeypair.publicKey, depResult.sinkId);
-  saveState({ phase: "MINT_CONFIRMED", mintResult });
-
-  // 3. Execute Jupiter Swap (AKT -> USDC) on Solana
-  const mintedUakt = BigInt(mintResult.amountUakt);
-  const swapResult = await buildAndExecuteJupiterSwap(
-    solConn,
-    solKeypair,
-    mintedUakt,
-    minFloorUsdcMicro,
-    false,
-  );
-  saveState({ phase: "SWAP_COMPLETED", swapResult });
-
-  // 4. Optional USDC return to CEX
-  if (RETURN_USDC_TO) {
-    const retResult = await returnUsdcToAddress(
-      solConn,
-      solKeypair,
-      RETURN_USDC_TO,
-      BigInt(swapResult.postUsdcMicro),
-      false,
-    );
-    saveState({ phase: "COMPLETED_WITH_RETURN", retResult });
+  try {
+    await runLoadedCycle(buildPorts({ store, akash, sol, cfg }), cfg);
+  } finally {
+    akash.client.close();
   }
-
-  log("DONE", "Arbitrage cycle finished successfully!", loadState());
 }
 
-main().catch((err) => {
-  console.error(`\n[FATAL ERROR] ${err.stack || err.message || err}`);
-  process.exit(1);
-});
+// ---------------------------------------------------------------------------
+// Swap-only (AKT already on Solana)
+// ---------------------------------------------------------------------------
+async function runSwapOnly(cfg, store, existing) {
+  refuseIfBusy(store, existing, cfg);
+  const sol = await loadSolana(cfg);
+  const wallet = await sol.inspect();
+  const balance = BigInt(wallet.aktBalanceUakt);
+
+  let amountUakt = cfg.amountMax ? balance : cfg.amountUakt;
+  if (amountUakt <= 0n || amountUakt > balance) {
+    const problem = `the Solana wallet holds ${fmtAkt(balance)} AKT`;
+    if (cfg.execute) throw new UserError(`Cannot sell ${cfg.amountMax ? "max" : fmtAkt(amountUakt)} AKT: ${problem}.`);
+    if (amountUakt <= 0n) amountUakt = 1_000_000_000n;
+    log("SWAP-ONLY", `NOTE: ${problem}; quoting ${fmtAkt(amountUakt)} AKT for illustration only.`);
+  }
+
+  let floorMicro = null;
+  if (cfg.minUsdcOutMicro !== null) floorMicro = cfg.minUsdcOutMicro;
+  else if (cfg.refPriceMicro !== null) floorMicro = notionalMicro(amountUakt, cfg.refPriceMicro) + cfg.floorMarginMicro;
+
+  const quote = await sol.jup.quote(amountUakt, cfg.swapSlippageBps);
+  const sendable = floorMicro === null ? null : swapSendable({ thresholdMicro: quote.thresholdMicro, floorMicro });
+  log("SWAP-ONLY", "Market", {
+    sellAkt: fmtAkt(amountUakt),
+    quoteUsdc: fmtUsd(quote.outMicro),
+    minimumUsdc: fmtUsd(quote.thresholdMicro),
+    floorUsdc: floorMicro === null ? (cfg.noFloor ? "none (--no-floor)" : "none given") : fmtUsd(floorMicro),
+    sendableNow: sendable ?? true,
+    priceImpactBps: quote.priceImpactBps,
+    returnUsdcTo: cfg.returnUsdcTo,
+  });
+
+  if (cfg.dryRun) {
+    try {
+      const built = await sol.ports.buildSwap(quote, { allowSimulationFailure: true });
+      log("DRY-RUN-SUMMARY", "Swap built and signed in memory; not sent.", {
+        bytes: Buffer.from(built.rawTxB64, "base64").length,
+        simulation: built.simulationError ?? "ok",
+      });
+    } catch (e) {
+      log("DRY-RUN-SUMMARY", `Could not build the swap: ${e.message}`);
+    }
+    return;
+  }
+
+  store.acquireLock();
+  store.begin({
+    mode: "swap-only",
+    phase: "MINT_CONFIRMED",
+    stateVersion: STATE_VERSION,
+    solanaAddress: sol.address,
+    returnUsdcTo: cfg.returnUsdcTo,
+    swapSlippageBps: cfg.swapSlippageBps,
+    floorMicro,
+    noFloor: cfg.noFloor,
+    costMicro: cfg.refPriceMicro !== null ? notionalMicro(amountUakt, cfg.refPriceMicro) : null,
+    mint: { amountUakt },
+  });
+  await runLoadedCycle(buildPorts({ store, sol, cfg }), cfg);
+}
+
+// ---------------------------------------------------------------------------
+// Auto mode: watch Coinbase, buy only when the round trip pays, then run the cycle
+// ---------------------------------------------------------------------------
+const SIGNALS_HEADER =
+  "ts,type,signal_ts,buy_akt,limit_price,taker_fee_pct,worst_cost_usd,expected_cost_usd,jup_out_usd," +
+  "net_after_cushion_usd,expected_net_usd,premium_pct,delay_sec,later_out_usd,later_net_usd,later_gate_open";
+
+function appendSignalRow(file, cols) {
+  mkdirSync(dirname(file), { recursive: true });
+  if (!existsSync(file)) writeFileSync(file, `${SIGNALS_HEADER}\n`);
+  appendFileSync(file, `${cols.join(",")}\n`);
+}
+
+async function runAuto(cfg, store, existing) {
+  refuseIfBusy(store, existing, cfg);
+  const cb = loadCoinbase(cfg, { required: cfg.execute });
+  const sol = await loadSolana(cfg);
+  const akash = await loadAkash(cfg);
+
+  const product = await cb.getProduct();
+  if (!product.tradable) throw new UserError(`${cfg.product} is not tradable on Coinbase right now (status ${product.status}).`);
+
+  let takerFeePpm = cfg.takerFeePpm;
+  let feeSource = "--taker-fee-pct";
+  if (takerFeePpm === null) {
+    if (!cb.hasCredentials) {
+      throw new UserError(
+        "The taker fee decides whether a trade pays. Without a Coinbase API key pass it explicitly, e.g. --taker-fee-pct 0.6",
+      );
+    }
+    const tier = await cb.getFeeTier();
+    takerFeePpm = tier.takerFeePpm;
+    feeSource = `Coinbase fee tier "${tier.pricingTier ?? "?"}"`;
+  }
+
+  const targetUakt = cfg.amountUakt;
+  const buyUakt = buySizeUakt({
+    targetUakt,
+    feeBufferUakt: cfg.withdrawFeeBufferUakt,
+    baseStepUakt: product.baseIncrementUakt,
+  });
+
+  if (cfg.execute) {
+    try {
+      const perms = await cb.getKeyPermissions();
+      if (!perms.canTrade || !perms.canTransfer) {
+        throw new UserError("The Coinbase API key needs both trade and transfer permissions for --auto.");
+      }
+    } catch (e) {
+      if (e instanceof UserError) throw e;
+      log("INIT", `Could not read the API key permissions (${e.message}); continuing, the first order will tell.`);
+    }
+    const network = await cb.getAktNetworkStatus();
+    if (network !== null && network !== "online") {
+      throw new UserError(`Coinbase reports the Akash network as "${network}"; withdrawals would not go out.`);
+    }
+    if (!cfg.returnUsdcTo) {
+      log("INIT", "NOTE: no --return-usdc-to given; proceeds will stay in the Solana wallet.");
+    }
+    store.acquireLock();
+  }
+
+  log("INIT", cfg.dryRun ? "Auto mode, SHADOW run: signals are logged, nothing is bought" : "Auto mode, LIVE", {
+    product: cfg.product,
+    bridgeAkt: fmtAkt(targetUakt),
+    buyAkt: fmtAkt(buyUakt),
+    takerFeePct: formatDecimal(takerFeePpm, 4),
+    takerFeeSource: feeSource,
+    minNetUsd: fmtUsd(cfg.minNetMicro),
+    cushionBps: cfg.cushionBps,
+    slippageBps: cfg.swapSlippageBps,
+    maxUsdcPerCycle: cfg.maxUsdcPerCycleMicro === null ? null : fmtUsd(cfg.maxUsdcPerCycleMicro),
+    confirmTicks: cfg.confirmTicks,
+    pollMs: cfg.pollMs,
+    jupPollMs: cfg.jupPollMs,
+    akashAddress: akash.address,
+    solanaAddress: sol.address,
+    stopFile: cfg.stopFile,
+    signalsFile: cfg.dryRun ? cfg.signalsFile : null,
+  });
+
+  let lastSnapshot = null;
+  const getHealth = async () => {
+    lastSnapshot = await fetchSnapshot(akash, sol);
+    return evaluateBridge(lastSnapshot, targetUakt, { requireBalance: false, minSolLamports: cfg.minSolLamports });
+  };
+
+  /** Hard stop if any leftover inventory shows an earlier cycle is unfinished. */
+  const checkInventory = async (orderNotionalMicro) => {
+    const bal = await cb.getBalances();
+    const snapshot = lastSnapshot ?? (await fetchSnapshot(akash, sol));
+    const violations = inventoryViolations({
+      cbAktUakt: bal.aktAvailableUakt + bal.aktHoldUakt,
+      cbAktDustMaxUakt: cfg.cbAktDustMaxUakt,
+      akashWalletUakt: snapshot.akState.walletUakt,
+      sinkMinUakt: snapshot.akState.minPerTxUakt,
+      solAktUakt: BigInt(snapshot.solWallet.aktBalanceUakt),
+      cbUsdcMicro: bal.usdcAvailableMicro,
+      orderNotionalMicro,
+      allowLargeUsdcBalance: cfg.allowLargeUsdcBalance,
+    });
+    if (violations.length) throw new UserError(`Refusing to buy:\n  - ${violations.join("\n  - ")}`);
+    return bal;
+  };
+
+  if (cfg.execute) {
+    const book = await cb.getOrderBook({ limit: 50 });
+    const fill = fillFromAsks(book.asks, buyUakt);
+    if (!fill.ok) throw new UserError(`Coinbase book shows only ${fmtAkt(fill.availableUakt)} AKT on the ask side.`);
+    await checkInventory(fill.costMicro);
+  }
+
+  const followUps = [];
+  let cyclesDone = 0;
+  let lowUsdcLoggedAt = -Infinity;
+
+  const params = {
+    pollMs: cfg.pollMs,
+    jupPollMs: cfg.jupPollMs,
+    confirmTicks: cfg.confirmTicks,
+    buyUakt,
+    takerFeePpm,
+    fixedCostsMicro: cfg.fixedCostsMicro,
+    minNetMicro: cfg.minNetMicro,
+    cushionBps: cfg.cushionBps,
+    minPremiumBps: cfg.minPremiumBps,
+    maxNotionalMicro: cfg.maxUsdcPerCycleMicro,
+    maxImpactBps: cfg.maxImpactBps,
+  };
+
+  for (;;) {
+    const signal = await watchForEntry({
+      params,
+      getBook: () => cb.getOrderBook({ limit: 50 }),
+      getQuote: () => sol.jup.quote(targetUakt, cfg.swapSlippageBps),
+      getHealth,
+      now: Date.now,
+      sleep,
+      log,
+      shouldStop: () => existsSync(cfg.stopFile),
+      onTick: async ({ quote }) => {
+        // Shadow mode: what would the same position be worth once the withdrawal + bridge are through?
+        while (followUps.length && followUps[0].dueMs <= Date.now()) {
+          const f = followUps.shift();
+          const waited = Math.round((Date.now() - f.signalMs) / 1000);
+          const laterNet = quote.outMicro - f.worstCostMicro;
+          const gateOpen = gatePasses({ outMicro: quote.outMicro, costMicro: f.worstCostMicro, cushionBps: cfg.cushionBps });
+          appendSignalRow(cfg.signalsFile, [
+            new Date().toISOString(), "followup", f.signalTs, "", "", "", fmtUsd(f.worstCostMicro), "", "", "", "", "",
+            waited, fmtUsd(quote.outMicro), fmtUsd(laterNet), gateOpen,
+          ]);
+          log("SHADOW", `Follow-up for the ${f.signalTs} signal after ${waited}s: out ${fmtUsd(quote.outMicro)}, net ${fmtUsd(laterNet)} USDC, gate ${gateOpen ? "open" : "CLOSED"}`);
+        }
+      },
+    });
+
+    if (signal === null) {
+      log("STOP", `Stop file ${cfg.stopFile} present; not starting a new buy.`);
+      break;
+    }
+    const { ev, quote } = signal;
+
+    if (cfg.dryRun) {
+      const ts = new Date().toISOString();
+      const delaySec = cfg.withdrawLatencySec + 134;
+      appendSignalRow(cfg.signalsFile, [
+        ts, "signal", ts, fmtAkt(buyUakt), formatDecimal(ev.limitPriceMicro, 6, 4), formatDecimal(takerFeePpm, 4),
+        fmtUsd(ev.worstCostMicro), fmtUsd(ev.expectedCostMicro), fmtUsd(quote.outMicro), fmtUsd(ev.worstNetMicro),
+        fmtUsd(ev.expectedNetMicro), (Number(ev.premiumBps) / 100).toFixed(2), "", "", "", "",
+      ]);
+      followUps.push({ dueMs: Date.now() + delaySec * 1000, signalMs: Date.now(), signalTs: ts, worstCostMicro: ev.worstCostMicro });
+      log("SHADOW", `SIGNAL: would buy ${fmtAkt(buyUakt)} AKT at limit ${formatDecimal(ev.limitPriceMicro, 6, 4)} ` +
+        `(cost ${fmtUsd(ev.worstCostMicro)}, Solana out ${fmtUsd(quote.outMicro)}, net after cushion ${fmtUsd(ev.worstNetMicro)} USDC). ` +
+        `Follow-up quote in ${delaySec}s.`);
+      await sleep(60_000); // one signal per minute is enough for the log
+      continue;
+    }
+
+    // LIVE: last safety checks with fresh Coinbase balances, then the buy intent.
+    const bal = await checkInventory(ev.worstNotionalMicro);
+    const orderCost = ev.worstNotionalMicro + feeMicro(ev.worstNotionalMicro, takerFeePpm);
+    if (bal.usdcAvailableMicro < orderCost) {
+      if (Date.now() - lowUsdcLoggedAt > 60_000) {
+        log("AUTO", `Signal skipped: Coinbase has ${fmtUsd(bal.usdcAvailableMicro)} USDC available, the order needs ${fmtUsd(orderCost)}.`);
+        lowUsdcLoggedAt = Date.now();
+      }
+      await sleep(5_000);
+      continue;
+    }
+
+    store.begin({
+      mode: "auto",
+      phase: "BUY_SUBMITTED",
+      ...cycleSettings(cfg, akash.address, sol.address),
+      amountUakt: targetUakt,
+      buy: {
+        clientOrderId: randomUUID(),
+        buyUakt,
+        baseSize: formatDecimal(buyUakt, 6),
+        limitPrice: formatDecimal(ev.limitPriceMicro, 6),
+        decidedAtMs: Date.now(),
+        preAktAvailUakt: bal.aktAvailableUakt,
+        worstCostMicro: ev.worstCostMicro,
+        expectedCostMicro: ev.expectedCostMicro,
+        quoteOutMicro: quote.outMicro,
+      },
+    });
+    log("AUTO", `SIGNAL: buying ${fmtAkt(buyUakt)} AKT, FOK limit ${formatDecimal(ev.limitPriceMicro, 6, 4)} ` +
+      `(worst cost ${fmtUsd(ev.worstCostMicro)}, Solana out ${fmtUsd(quote.outMicro)} USDC).`);
+
+    const final = await runLoadedCycle(buildPorts({ store, akash, sol, cb, cfg }), cfg);
+    if (final.phase === "DONE") {
+      cyclesDone += 1;
+      if (cyclesDone >= cfg.maxCycles) {
+        log("STOP", `Completed ${cyclesDone} cycle(s) (--max-cycles ${cfg.maxCycles}).`);
+        break;
+      }
+    }
+    lastSnapshot = null;
+    await sleep(5_000);
+  }
+  akash.client.close();
+}
+
+// ---------------------------------------------------------------------------
+// Resume / abandon
+// ---------------------------------------------------------------------------
+async function runResume(cfg, store, existing) {
+  if (!existing) throw new UserError(`Nothing to resume: there is no state file at ${store.file}.`);
+  if (!store.isActive(existing)) {
+    log("RESUME", `The recorded cycle is already finished (${existing.phase}).`, summarize(existing));
+    return;
+  }
+  if (existing.stateVersion !== STATE_VERSION) {
+    throw new UserError(
+      `${store.file} was written by an older version of this bot (phase ${existing.phase}) and cannot be resumed ` +
+        `automatically. Settle that cycle by hand (see reports/03-sink-arb-bot-playbook.md), then run --execute --abandon-cycle.`,
+    );
+  }
+  const phase = existing.phase === "HALTED_NEEDS_OPERATOR" ? existing.haltedFrom : existing.phase;
+  if (!PHASE_DESCRIPTIONS[phase]) throw new UserError(`Unknown phase "${phase}" in ${store.file}; refusing to guess.`);
+
+  const info = {
+    cycleId: existing.cycleId,
+    mode: existing.mode,
+    phase: existing.phase,
+    haltReason: existing.haltReason ?? null,
+    next: PHASE_DESCRIPTIONS[phase],
+    floorUsdc: existing.floorMicro != null ? fmtUsd(existing.floorMicro) : existing.noFloor ? "none (--no-floor)" : null,
+    transferId: existing.deposit?.sinkId?.canonical ?? null,
+    stateFile: store.file,
+  };
+  if (cfg.dryRun) {
+    log("RESUME", "Dry run: this is what --execute --resume would continue. Nothing was changed.", info);
+    return;
+  }
+
+  store.acquireLock();
+  log("RESUME", `Continuing cycle ${existing.cycleId} at ${phase}.`, info);
+  if (existing.phase === "HALTED_NEEDS_OPERATOR") {
+    log("RESUME", `Clearing the halt ("${existing.haltReason}") and continuing from ${phase}.`);
+    resumeHalted(store);
+  }
+  if (cfg.returnUsdcTo && !store.state.returnUsdcTo) store.update({ returnUsdcTo: cfg.returnUsdcTo });
+
+  const sol = await loadSolana(cfg);
+  if (store.state.solanaAddress && store.state.solanaAddress !== sol.address) {
+    throw new UserError(`This cycle belongs to Solana wallet ${store.state.solanaAddress}, but the loaded keypair is ${sol.address}.`);
+  }
+  let akash = null;
+  if (PHASES_NEEDING_AKASH.has(phase)) {
+    akash = await loadAkash(cfg);
+    if (store.state.akashAddress && store.state.akashAddress !== akash.address) {
+      throw new UserError(`This cycle belongs to ${store.state.akashAddress}, but the keyring key is ${akash.address}.`);
+    }
+  }
+  const cb = existing.mode === "auto" && AUTO_PHASES_NEEDING_COINBASE.has(phase) ? loadCoinbase(cfg, { required: true }) : null;
+  try {
+    await runLoadedCycle(buildPorts({ store, akash, sol, cb, cfg }), cfg);
+  } finally {
+    akash?.client.close();
+  }
+}
+
+function runAbandon(store, existing) {
+  if (!existing) {
+    log("ABANDON", `There is no state file at ${store.file}; nothing to do.`);
+    return;
+  }
+  store.acquireLock();
+  const target = store.archive("abandoned");
+  log("ABANDON", `Cycle ${existing.cycleId ?? "?"} (phase ${existing.phase}) retired. The record was kept at ${target}.`);
+}
+
+// ---------------------------------------------------------------------------
+async function main() {
+  let cfg;
+  try {
+    cfg = parseConfig(process.argv.slice(2));
+  } catch (e) {
+    if (e instanceof ConfigError) {
+      console.error(`Error: ${e.message}`);
+      process.exit(64);
+    }
+    throw e;
+  }
+  if (cfg.help) {
+    console.log(HELP);
+    return;
+  }
+  DRY = cfg.dryRun;
+  if (LOADED_ENV_FILE) log("INIT", `Settings loaded from ${LOADED_ENV_FILE}`);
+
+  const store = createStateStore({ file: cfg.stateFile, readOnly: cfg.dryRun });
+  process.on("exit", () => store.releaseLock());
+  let interrupts = 0;
+  process.on("SIGINT", () => {
+    interrupts += 1;
+    if (!cycleInFlight || interrupts >= 2) {
+      store.releaseLock();
+      process.exit(130);
+    }
+    log("SIGINT", "A cycle is in flight and its state is saved after every step. Press Ctrl+C again to stop now; continue later with --execute --resume.");
+  });
+
+  const existing = store.load();
+  if (cfg.mode === "abandonCycle") return runAbandon(store, existing);
+  if (cfg.mode === "resume") return runResume(cfg, store, existing);
+  if (cfg.mode === "swapOnly") return runSwapOnly(cfg, store, existing);
+  if (cfg.mode === "auto") return runAuto(cfg, store, existing);
+  return runManual(cfg, store, existing);
+}
+
+main().then(
+  () => process.exit(0),
+  (err) => {
+    if (err instanceof CycleHaltedError) process.exit(2);
+    if (
+      err instanceof UserError ||
+      err instanceof StateBusyError ||
+      err instanceof StateCorruptError ||
+      err instanceof StateLockedError
+    ) {
+      console.error(`\nError: ${err.message}`);
+      process.exit(1);
+    }
+    console.error(`\n[FATAL ERROR] ${err.stack || err.message || err}`);
+    process.exit(1);
+  },
+);
